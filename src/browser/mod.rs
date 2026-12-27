@@ -23,11 +23,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_22,
 };
 use webview2_com::{
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, HistoryChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, SourceChangedEventHandler,
-    WebResourceRequestedEventHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::core::{HSTRING, Interface, PWSTR};
@@ -38,6 +39,7 @@ pub const WM_RHOMBUS_AD_BLOCKED: u32 = 0x8002;
 pub const WM_RHOMBUS_ENV_READY: u32 = 0x8003;
 pub const WM_RHOMBUS_NEW_TAB_REQUEST: u32 = 0x8004;
 pub const WM_RHOMBUS_INTERNAL_NAV: u32 = 0x8005;
+pub const WM_RHOMBUS_FULLSCREEN: u32 = 0x8008;
 
 /// Balanced, low-RAM & low-GPU Chromium launch flags for WebView2.
 /// Keeps standard site isolation / browser characteristics intact so verification checks work cleanly.
@@ -190,6 +192,7 @@ pub struct TabEventSink {
     pub loading: Rc<RefCell<Option<bool>>>,
     pub nav_state: Rc<RefCell<Option<(bool, bool)>>>,
     pub blocked_delta: Rc<RefCell<u64>>,
+    pub last_video_click: Rc<RefCell<Option<std::time::Instant>>>,
 }
 
 /// Wires adblock interception, cosmetic hiding, navigation tracking, and popup handling.
@@ -202,6 +205,37 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
             let _ = settings.SetIsStatusBarEnabled(false);
             let _ = settings.SetIsZoomControlEnabled(true);
             let _ = settings.SetIsBuiltInErrorPageEnabled(true);
+        }
+    }
+
+    // 1b. Inject anti-popunder & video-clickjacking guard into documents and iframes
+    unsafe {
+        let _ = wv.AddScriptToExecuteOnDocumentCreated(
+            &HSTRING::from(crate::adblock::POPUNDER_GUARD_JS),
+            None,
+        );
+    }
+
+    // 1c. Receive lightweight video-click signal so NewWindowRequested blocks
+    //     cross-origin popups opened natively by clicking a video player.
+    {
+        let sink = Rc::clone(&sink);
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args_opt| {
+            if let Some(args) = args_opt {
+                let mut pw = PWSTR::null();
+                if unsafe { args.TryGetWebMessageAsString(&mut pw) }.is_ok() && !pw.is_null() {
+                    let msg = unsafe { pw.to_string() }.unwrap_or_default();
+                    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+                    if msg == "rhombus:video_click" {
+                        *sink.last_video_click.borrow_mut() = Some(std::time::Instant::now());
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_WebMessageReceived(&handler, &mut token);
         }
     }
 
@@ -450,11 +484,40 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
                                 })
                                 .unwrap_or_else(|| uri.clone());
 
-                            let is_ad_popup = sink
-                                .shield
-                                .write()
-                                .map(|mut s| s.should_block(&uri, &source_url, "main_frame"))
+                            let mut user_init = windows::core::BOOL::default();
+                            let _ = unsafe { args.IsUserInitiated(&mut user_init) };
+                            let cross_origin_popup = match (
+                                crate::storage::extract_host(&uri),
+                                crate::storage::extract_host(&source_url),
+                            ) {
+                                (Some(dst), Some(src)) => dst != src,
+                                _ => false,
+                            };
+                            let site_paused = crate::storage::extract_host(&source_url)
+                                .and_then(|h| sink.shield.read().ok().map(|s| s.is_site_paused(&h)))
                                 .unwrap_or(false);
+                            let auth_or_verification =
+                                crate::adblock::is_auth_or_verification_popup(&uri)
+                                    || crate::adblock::is_verification_url(&source_url);
+                            let recent_video_click = sink
+                                .last_video_click
+                                .borrow()
+                                .map(|t| t.elapsed() < std::time::Duration::from_millis(2000))
+                                .unwrap_or(false);
+                            let suspicious = crate::adblock::is_suspicious_popup_url(&uri, &source_url);
+
+                            let is_ad_popup = if site_paused || auth_or_verification {
+                                false
+                            } else if cross_origin_popup
+                                && (!user_init.as_bool() || recent_video_click || suspicious)
+                            {
+                                true
+                            } else {
+                                sink.shield
+                                    .write()
+                                    .map(|mut s| s.should_block(&uri, &source_url, "main_frame"))
+                                    .unwrap_or(false)
+                            };
 
                             if is_ad_popup {
                                 *sink.blocked_delta.borrow_mut() += 1;
@@ -509,6 +572,32 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
         let mut token = 0i64;
         unsafe {
             let _ = wv.add_PermissionRequested(&handler, &mut token);
+        }
+    }
+    // 11. HTML5 video fullscreen (YouTube, etc.) -> tell main window to go true fullscreen
+    {
+        let sink = Rc::clone(&sink);
+        let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+            move |wv_opt, _| {
+                if let Some(w) = wv_opt {
+                    let mut is_fs = windows::core::BOOL::default();
+                    if unsafe { w.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(sink.hwnd),
+                                WM_RHOMBUS_FULLSCREEN,
+                                windows::Win32::Foundation::WPARAM(if is_fs.as_bool() { 1 } else { 0 }),
+                                windows::Win32::Foundation::LPARAM(sink.tab_id as isize),
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_ContainsFullScreenElementChanged(&handler, &mut token);
         }
     }
 }

@@ -15,9 +15,10 @@ use crate::animation::SmoothValue;
 use crate::browser::tab::{Tab, TabMemoryState};
 use crate::browser::{
     PendingEvents, TabEventSink, WM_RHOMBUS_AD_BLOCKED, WM_RHOMBUS_ENV_READY,
-    WM_RHOMBUS_INTERNAL_NAV, WM_RHOMBUS_NEW_TAB_REQUEST, WM_RHOMBUS_TAB_UPDATED,
-    attach_tab_handlers, clear_all_cookies, create_tab_controller, init_environment, load_html,
-    navigate_webview, set_controller_bg_color, update_controller_bounds,
+    WM_RHOMBUS_FULLSCREEN, WM_RHOMBUS_INTERNAL_NAV, WM_RHOMBUS_NEW_TAB_REQUEST,
+    WM_RHOMBUS_TAB_UPDATED, attach_tab_handlers, clear_all_cookies, create_tab_controller,
+    init_environment, load_html, navigate_webview, set_controller_bg_color,
+    update_controller_bounds,
 };
 use crate::pages::{
     build_bookmarks_html, build_cookies_html, build_history_html, build_settings_html,
@@ -37,8 +38,8 @@ use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmSetWindowAttribute,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
@@ -100,6 +101,9 @@ struct RhombusApp {
     active_index: usize,
     hover: HitTarget,
     tracking_mouse: bool,
+    is_fullscreen: bool,
+    fs_saved_rect: RECT,
+    fs_was_maximized: bool,
 
     // Smooth animation state
     omnibox_focus: SmoothValue,
@@ -167,6 +171,9 @@ impl RhombusApp {
             active_index: 0,
             hover: HitTarget::None,
             tracking_mouse: false,
+            is_fullscreen: false,
+            fs_saved_rect: RECT::default(),
+            fs_was_maximized: false,
             omnibox_focus: SmoothValue::new(0.0, 16.0),
             load_progress: SmoothValue::new(0.0, 6.0),
             load_bar_alpha: SmoothValue::new(0.0, 10.0),
@@ -298,11 +305,95 @@ impl RhombusApp {
 
     fn content_rect(&self) -> RECT {
         let (w, h) = self.client_size();
+        if self.is_fullscreen {
+            return RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+        }
         RECT {
             left: 0,
             top: self.layout.total_chrome_h.round() as i32,
             right: w,
             bottom: h.max(self.layout.total_chrome_h.round() as i32),
+        }
+    }
+
+    fn set_fullscreen(&mut self, enter: bool) {
+        if enter == self.is_fullscreen {
+            return;
+        }
+        if enter {
+            self.hide_tooltip();
+            self.hover = HitTarget::None;
+            self.tracking_mouse = false;
+            self.fs_was_maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut wr);
+                self.fs_saved_rect = wr;
+                let _ = ShowWindow(self.omnibox, SW_HIDE);
+            }
+            self.is_fullscreen = true;
+            if self.fs_was_maximized {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                }
+            }
+            // Remove rounded corners for crisp edge-to-edge video fullscreen.
+            let corner_val: u32 = DWMWCP_DONOTROUND.0 as u32;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&corner_val as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+            let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
+                let r = mi.rcMonitor;
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOP),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            self.relayout();
+        } else {
+            self.is_fullscreen = false;
+            self.apply_dwm_attributes();
+            unsafe {
+                let _ = ShowWindow(self.omnibox, SW_SHOW);
+                if self.fs_was_maximized {
+                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                } else {
+                    let r = self.fs_saved_rect;
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        (r.right - r.left).max(400),
+                        (r.bottom - r.top).max(300),
+                        SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            self.relayout();
+            self.request_full_paint();
         }
     }
 
@@ -320,8 +411,10 @@ impl RhombusApp {
         let _ = self.renderer.ensure_target(self.hwnd, w as u32, h as u32);
 
         let (ex, ey, ew, eh) = self.layout.omnibox_edit_rect;
-        unsafe {
-            let _ = MoveWindow(self.omnibox, ex, ey, ew, eh, true);
+        if !self.is_fullscreen {
+            unsafe {
+                let _ = MoveWindow(self.omnibox, ex, ey, ew, eh, true);
+            }
         }
 
         let content = self.content_rect();
@@ -424,7 +517,7 @@ impl RhombusApp {
     }
 
     fn paint(&mut self) {
-        if unsafe { IsIconic(self.hwnd) }.as_bool() {
+        if self.is_fullscreen || unsafe { IsIconic(self.hwnd) }.as_bool() {
             return;
         }
         let (w, h) = self.client_size();
@@ -551,6 +644,7 @@ impl RhombusApp {
                 loading: Rc::new(RefCell::new(None)),
                 nav_state: Rc::new(RefCell::new(None)),
                 blocked_delta: Rc::new(RefCell::new(0)),
+                last_video_click: Rc::new(RefCell::new(None)),
             });
             attach_tab_handlers(&wv, Rc::clone(&sink));
             self.sinks.insert(tab_id, sink);
@@ -1124,6 +1218,9 @@ impl RhombusApp {
         }
         let prev = self.active_index;
         if prev != index && prev < self.tabs.len() {
+            if self.is_fullscreen {
+                self.set_fullscreen(false);
+            }
             self.tabs[prev].last_active = Instant::now();
             self.tabs[prev].refresh_audio_state();
             if !self.tabs[prev].is_playing_audio {
@@ -1590,8 +1687,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     match msg {
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
-                // Keep frameless client area while respecting the Windows taskbar when maximized!
-                if unsafe { IsZoomed(hwnd) }.as_bool() {
+                let is_fs = APP.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|a| a.is_fullscreen))
+                        .unwrap_or(false)
+                });
+                // Keep frameless client area while respecting the Windows taskbar when maximized
+                // (except in true HTML5 video fullscreen where we cover the entire monitor).
+                if !is_fs && unsafe { IsZoomed(hwnd) }.as_bool() {
                     let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
                     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                     let mut mi = MONITORINFO {
@@ -1606,8 +1710,14 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
         }
         WM_NCHITTEST => {
-            // Enable native 6px frameless resize edges when not maximized.
-            if !unsafe { IsZoomed(hwnd) }.as_bool() {
+            let is_fs = APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|a| a.is_fullscreen))
+                    .unwrap_or(false)
+            });
+            // Enable native 6px frameless resize edges when not maximized/fullscreen.
+            if !is_fs && !unsafe { IsZoomed(hwnd) }.as_bool() {
                 let mut wr = RECT::default();
                 if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -1841,6 +1951,21 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_RHOMBUS_INTERNAL_NAV => {
             with_app(|app| app.on_internal_nav());
+            return LRESULT(0);
+        }
+        WM_RHOMBUS_FULLSCREEN => {
+            let enter = wparam.0 != 0;
+            let tab_id = lparam.0 as u64;
+            with_app(|app| {
+                let is_active = app
+                    .tabs
+                    .get(app.active_index)
+                    .map(|t| t.id == tab_id)
+                    .unwrap_or(false);
+                if is_active || !enter {
+                    app.set_fullscreen(enter);
+                }
+            });
             return LRESULT(0);
         }
         crate::adblock::updater::WM_RHOMBUS_FILTERS_READY => {

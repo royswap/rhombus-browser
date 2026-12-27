@@ -31,6 +31,242 @@ pub fn is_verification_url(url: &str) -> bool {
     EXEMPT.iter().any(|p| lower.contains(p))
 }
 
+/// Detects disposable/rotating ad-network popup URLs that haven't hit EasyList yet
+/// (e.g., `https://wb.metringclastic.click/cx/7h7N8tbPOTsIllhAwidSMz...`).
+pub fn is_suspicious_popup_url(url: &str, source_url: &str) -> bool {
+    if is_verification_url(url) || is_verification_url(source_url) {
+        return false;
+    }
+    let Some(dst_host) = crate::storage::extract_host(url) else {
+        return false;
+    };
+    if let Some(src_host) = crate::storage::extract_host(source_url) {
+        if dst_host == src_host {
+            return false;
+        }
+    }
+    let lower_host = dst_host.to_ascii_lowercase();
+    const AUTH_HOSTS: &[&str] = &[
+        "accounts.google.com",
+        "appleid.apple.com",
+        "login.microsoftonline.com",
+        "github.com",
+        "discord.com",
+    ];
+    if AUTH_HOSTS.iter().any(|ah| lower_host == *ah || lower_host.ends_with(&format!(".{ah}"))) {
+        return false;
+    }
+
+    // 1. High-abuse rotating ad/popunder TLDs
+    const AD_TLDS: &[&str] = &[
+        ".click", ".cfd", ".sbs", ".cyou", ".icu", ".quest", ".rest", ".monster",
+        ".buzz", ".lol", ".mom", ".top", ".bond", ".autos", ".makeup", ".beauty",
+        ".hair", ".skin", ".homes", ".boats", ".yachts", ".lat", ".pics", ".bid",
+        ".loan", ".gq", ".ml", ".ga", ".cf", ".tk",
+    ];
+    if AD_TLDS.iter().any(|tld| lower_host.ends_with(tld)) {
+        return true;
+    }
+
+    // 2. Opaque long random tracker path segments (e.g. /cx/<60+ random chars>)
+    if let Some(after_scheme) = url.split_once("://").map(|(_, r)| r) {
+        if let Some((_, path_and_q)) = after_scheme.split_once('/') {
+            let path = path_and_q.split(['?', '#']).next().unwrap_or("");
+            if path.split('/').any(|seg| {
+                seg.len() >= 48
+                    && seg.bytes().any(|b| b.is_ascii_uppercase())
+                    && seg.bytes().any(|b| b.is_ascii_lowercase())
+                    && seg.bytes().any(|b| b.is_ascii_digit())
+            }) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Checks if a URL is likely a legitimate login/OAuth or verification popup.
+pub fn is_auth_or_verification_popup(url: &str) -> bool {
+    if is_verification_url(url) {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    const AUTH_HOSTS: &[&str] = &[
+        "accounts.google.com",
+        "appleid.apple.com",
+        "login.microsoftonline.com",
+        "github.com",
+        "discord.com",
+    ];
+    if let Some(host) = crate::storage::extract_host(url) {
+        let h = host.to_ascii_lowercase();
+        if AUTH_HOSTS.iter().any(|ah| h == *ah || h.ends_with(&format!(".{ah}"))) {
+            return true;
+        }
+    }
+    lower.contains("/oauth") || lower.contains("/login") || lower.contains("/signin")
+}
+
+/// Self-contained script injected via `AddScriptToExecuteOnDocumentCreated` so it
+/// runs before page/iframe scripts. Neutralizes streaming-site clickjack overlays,
+/// synthetic hidden `<a target="_blank">` clicks, and `window.open` popunders when
+/// clicking a video player to pause/play.
+pub const POPUNDER_GUARD_JS: &str = r#"(function(){
+  try {
+    if (window.__rhombusPopGuard) return;
+    window.__rhombusPopGuard = true;
+
+    const loc = (location.href || '').toLowerCase();
+    const host = (location.hostname || '').toLowerCase();
+    if (!loc.startsWith('http://') && !loc.startsWith('https://')) return;
+    if (
+      host.includes('challenges.cloudflare.com') ||
+      host.includes('hcaptcha.com') ||
+      host.includes('recaptcha.net') ||
+      host.includes('arkoselabs.com') ||
+      host.includes('funcaptcha.com') ||
+      loc.includes('/cdn-cgi/challenge-platform/') ||
+      loc.includes('/recaptcha')
+    ) return;
+
+    const notifyVideoClick = () => {
+      try {
+        if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+          window.chrome.webview.postMessage('rhombus:video_click');
+        }
+      } catch (_) {}
+    };
+
+    const AUTH_RE = /\/(oauth|login|signin|sign-in|auth|sso)(\/|\?|$)/i;
+    const AUTH_HOSTS = ['accounts.google.com', 'appleid.apple.com', 'login.microsoftonline.com', 'github.com', 'discord.com'];
+
+    const isCrossOrigin = (rawUrl) => {
+      try {
+        const u = new URL(rawUrl, location.href);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+        return u.hostname.toLowerCase() !== host;
+      } catch (_) {
+        return false;
+      }
+    };
+
+    const isAllowedPopupUrl = (rawUrl) => {
+      try {
+        const u = new URL(rawUrl, location.href);
+        const h = u.hostname.toLowerCase();
+        if (h === host) return true;
+        if (AUTH_HOSTS.some((ah) => h === ah || h.endsWith('.' + ah))) return true;
+        if (AUTH_RE.test(u.pathname)) return true;
+        if (h.includes('challenges.cloudflare.com') || h.includes('hcaptcha.com') || h.includes('recaptcha.net')) return true;
+        return false;
+      } catch (_) {
+        return false;
+      }
+    };
+
+    const isTransparentOverlay = (el, overVideo) => {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = el.tagName;
+      if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return false;
+      if (el.closest && el.closest('button, [role="button"], input, select, textarea, .ytp-chrome-bottom, .vjs-control-bar, .plyr__controls')) return false;
+      let st;
+      try { st = getComputedStyle(el); } catch (_) { return false; }
+      if (st.position !== 'fixed' && st.position !== 'absolute') return false;
+      const opacity = parseFloat(st.opacity);
+      const bg = st.backgroundColor || '';
+      const transparentBg = !bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)' || /rgba\([^)]*,\s*0?\.0[0-9]*\)/.test(bg);
+      const invisible = (opacity < 0.08) || (transparentBg && (!el.innerText || el.innerText.trim().length === 0));
+      if (!invisible) return false;
+      // If directly covering a <video>, neutralize regardless of overlay size!
+      if (overVideo) return true;
+      const z = parseInt(st.zIndex, 10) || 0;
+      const rect = el.getBoundingClientRect();
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 1;
+      const coversLarge = rect.width >= vw * 0.45 && rect.height >= vh * 0.45;
+      return coversLarge && (z >= 10 || tag === 'A' || tag === 'DIV' || tag === 'IFRAME');
+    };
+
+    const hasVideoUnderPoint = (x, y) => {
+      try {
+        const stack = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [];
+        return stack.some((e) => e && (e.tagName === 'VIDEO' || e.tagName === 'IFRAME'));
+      } catch (_) {
+        return false;
+      }
+    };
+
+    let lastClickTime = 0;
+    let lastClickWasVideoOrOverlay = false;
+    let lastClickOnRealAnchor = false;
+
+    const recordClick = (e) => {
+      const t = e.target;
+      lastClickTime = performance.now();
+      const overVideo = hasVideoUnderPoint(e.clientX, e.clientY);
+      const isVideo = t && (t.tagName === 'VIDEO' || (t.closest && t.closest('video, .jwplayer, .video-js, .plyr, [data-player]')));
+      const overlay = isTransparentOverlay(t, overVideo);
+      const anchor = t && t.closest ? t.closest('a[href]') : null;
+      lastClickOnRealAnchor = !!(anchor && !overlay && !overVideo && anchor.getBoundingClientRect().width > 0 && anchor.getBoundingClientRect().height > 0);
+      lastClickWasVideoOrOverlay = !!(isVideo || overlay || overVideo);
+
+      if (lastClickWasVideoOrOverlay) {
+        notifyVideoClick();
+      }
+
+      if (overlay && (overVideo || t.tagName === 'A' || t.tagName === 'DIV')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        try { t.style.setProperty('pointer-events', 'none', 'important'); } catch (_) {}
+      }
+    };
+
+    document.addEventListener('pointerdown', recordClick, true);
+    document.addEventListener('mousedown', recordClick, true);
+    document.addEventListener('click', recordClick, true);
+
+    // Block synthetic offscreen/hidden <a target="_blank"> clicks used by popunders.
+    const origAnchorClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      try {
+        const href = this.href || '';
+        const target = (this.target || '').toLowerCase();
+        if (href && isCrossOrigin(href) && !isAllowedPopupUrl(href)) {
+          const st = getComputedStyle(this);
+          const rect = this.getBoundingClientRect();
+          const hidden = !this.isConnected ||
+            st.display === 'none' ||
+            st.visibility === 'hidden' ||
+            parseFloat(st.opacity) < 0.08 ||
+            rect.width === 0 ||
+            rect.height === 0;
+          if (hidden || (target === '_blank' && lastClickWasVideoOrOverlay)) {
+            return undefined;
+          }
+        }
+      } catch (_) {}
+      return origAnchorClick.apply(this, arguments);
+    };
+
+    // Guard window.open against cross-origin popunders fired on video/overlay clicks.
+    const origOpen = window.open;
+    const dummyWin = { closed: true, focus() {}, blur() {}, close() {}, postMessage() {} };
+    window.open = function (url, target, features) {
+      try {
+        const u = url ? String(url) : '';
+        if (u && isCrossOrigin(u) && !isAllowedPopupUrl(u)) {
+          const sinceClick = performance.now() - lastClickTime;
+          if (lastClickWasVideoOrOverlay || !lastClickOnRealAnchor || sinceClick > 1500) {
+            return dummyWin;
+          }
+        }
+      } catch (_) {}
+      return origOpen.apply(this, arguments);
+    };
+  } catch (_) {}
+})();"#;
+
 pub struct ShieldEngine {
     engine: Engine,
     pub enabled: bool,
@@ -360,6 +596,22 @@ mod tests {
             "script"
         ));
         assert!(shield.cosmetic_hide_css("https://challenges.cloudflare.com/").is_none());
+    }
+
+    #[test]
+    fn detects_suspicious_popup_urls() {
+        assert!(is_suspicious_popup_url(
+            "https://wb.metringclastic.click/cx/7h7N8tbPOTsIllhAwidSMzRH0YgzTXf7eYDijDpR5WdOQZGO4r3t0Erd4CKrHWj5",
+            "https://ramoflix.example/watch"
+        ));
+        assert!(!is_suspicious_popup_url(
+            "https://accounts.google.com/o/oauth2/auth",
+            "https://ramoflix.example/watch"
+        ));
+        assert!(!is_suspicious_popup_url(
+            "https://github.com/royswap/rhombus-browser",
+            "https://ramoflix.example/watch"
+        ));
     }
 
     #[test]
