@@ -32,12 +32,24 @@ fn main() {
 }
 
 fn find_webview2_loader(build_dir: &Path, arch_dir: &str) -> Option<PathBuf> {
-    let sys_dir = build_dir.join("webview2-com-sys");
-    let entries = fs::read_dir(sys_dir).ok()?;
+    // Support both Cargo layouts: build/webview2-com-sys/<hash>/out/<arch> and build/webview2-com-sys-<hash>/out/<arch>
+    let entries = fs::read_dir(build_dir).ok()?;
     for entry in entries.flatten() {
-        let candidate = entry.path().join("out").join(arch_dir).join("WebView2Loader.dll");
-        if candidate.is_file() {
-            return Some(candidate);
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("webview2-com-sys") {
+            continue;
+        }
+        let direct = entry.path().join("out").join(arch_dir).join("WebView2Loader.dll");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Ok(sub_entries) = fs::read_dir(entry.path()) {
+            for sub in sub_entries.flatten() {
+                let nested = sub.path().join("out").join(arch_dir).join("WebView2Loader.dll");
+                if nested.is_file() {
+                    return Some(nested);
+                }
+            }
         }
     }
     None

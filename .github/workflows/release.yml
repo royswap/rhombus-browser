@@ -28,6 +28,18 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
+      - name: Stage WebView2Loader.dll
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -match "\\x64\\" } |
+            Select-Object -First 1
+          if (-not $dll) {
+            throw "WebView2Loader.dll (x64) not found under target\release\build"
+          }
+          Copy-Item $dll.FullName "target\release\WebView2Loader.dll" -Force
+          Write-Host "Copied $($dll.FullName) -> target\release\WebView2Loader.dll"
+
       - name: Determine version
         id: ver
         shell: pwsh
