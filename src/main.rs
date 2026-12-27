@@ -181,16 +181,26 @@ impl RhombusApp {
         app.active_index = 0;
 
         let potato_mode = app.settings.potato_mode;
+        let warp_enabled = app.settings.warp_enabled;
         app.apply_dwm_attributes();
         app.apply_edit_font();
         app.relayout();
         app.sync_omnibox_text();
-        // WARP proxy mode temporarily disabled.
+        let warp_shim_port = if warp_enabled {
+            let port = crate::warp::start_local_dns_shim().ok();
+            // Ensure WARP daemon is connected in the background without blocking startup.
+            std::thread::spawn(|| {
+                let _ = crate::warp::enable_browser_only();
+            });
+            port
+        } else {
+            None
+        };
         init_environment(
             hwnd,
             &app.storage.webview_data_dir,
             potato_mode,
-            false,
+            warp_shim_port,
             Rc::clone(&app.pending),
         );
         app
@@ -437,7 +447,7 @@ impl RhombusApp {
             active_blocked_count: active_blocked,
             active_is_bookmarked,
             potato_mode: self.settings.potato_mode,
-            warp_active: false,
+            warp_active: self.launch_warp_enabled,
             update_available: self
                 .update_state
                 .lock()

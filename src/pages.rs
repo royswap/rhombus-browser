@@ -451,7 +451,7 @@ pub fn build_settings_html(
 
     let restart_notice = if settings.warp_enabled != launch_warp_enabled {
         r#"<div class="notice">
-  <span>Restart Rhombus to apply changes.</span>
+  <span>Restart Rhombus so WebView2 applies the updated browser-only WARP routing.</span>
   <a class="btn btn-accent" href="rhombus://restart">Restart Rhombus</a>
 </div>"#
             .to_string()
@@ -459,7 +459,14 @@ pub fn build_settings_html(
         String::new()
     };
 
-    let _ = (badge_cls, badge_text, warp_controls, restart_notice, warp_message);
+    let msg_notice = warp_message
+        .map(|m| {
+            format!(
+                r#"<div class="notice"><span>{}</span></div>"#,
+                escape_html(m)
+            )
+        })
+        .unwrap_or_default();
 
     // 4. In-app updates section
     let (upd_badge_cls, upd_badge_text, upd_actions, upd_notes) = match update_state {
@@ -559,6 +566,19 @@ pub fn build_settings_html(
     </div>
   </div>
   <div class="theme-grid">{theme_cards}</div>
+</div>
+
+<div class="section">
+  <div class="section-head">
+    <div>
+      <h2>Cloudflare 1.1.1.1 WARP (Browser Only)</h2>
+      <div class="sub">Uses WARP's local SOCKS5 proxy mode with a built-in local-DNS shim strictly inside Rhombus. Other apps and Windows network settings are never modified.</div>
+    </div>
+    <span class="{badge_cls}">{badge_text}</span>
+  </div>
+  {warp_controls}
+  {restart_notice}
+  {msg_notice}
 </div>
 
 <div class="section">

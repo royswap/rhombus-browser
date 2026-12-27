@@ -71,7 +71,7 @@ pub fn init_environment(
     hwnd: HWND,
     user_data_dir: &Path,
     potato_mode: bool,
-    warp_enabled: bool,
+    warp_shim_port: Option<u16>,
     pending: Rc<RefCell<PendingEvents>>,
 ) {
     let options: ICoreWebView2EnvironmentOptions = {
@@ -80,10 +80,9 @@ pub fn init_environment(
         if potato_mode {
             args.push_str(" --disable-gpu-compositing");
         }
-        let warp_args = crate::warp::browser_args_for_warp(warp_enabled);
-        if !warp_args.is_empty() {
+        if let Some(port) = warp_shim_port {
             args.push(' ');
-            args.push_str(&warp_args);
+            args.push_str(&crate::warp::browser_args_for_shim_port(port));
         }
         unsafe {
             let _ = opts.set_additional_browser_arguments(args);
