@@ -239,6 +239,7 @@ pub struct ChromeDrawState<'a> {
     pub active_index: usize,
     pub hover: HitTarget,
     pub is_maximized: bool,
+    pub window_height: f32,
     pub omnibox_focused: f32,
     pub load_progress: f32,
     pub load_bar_alpha: f32,
@@ -257,6 +258,18 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
     };
     let s = layout.scale;
     let p = state.palette;
+
+    // Fill content area with theme background so switching to an initializing
+    // tab never exposes uninitialized black pixels (WS_CLIPCHILDREN keeps
+    // visible WebView2 controllers excluded from this paint).
+    if state.window_height > layout.total_chrome_h {
+        GpuRenderer::fill_rect(
+            target,
+            brush,
+            rect(0.0, layout.total_chrome_h, layout.width, state.window_height),
+            p.tab_strip_bg,
+        );
+    }
 
     // Backgrounds
     GpuRenderer::fill_rect(

@@ -17,7 +17,7 @@ use crate::browser::{
     PendingEvents, TabEventSink, WM_RHOMBUS_AD_BLOCKED, WM_RHOMBUS_ENV_READY,
     WM_RHOMBUS_INTERNAL_NAV, WM_RHOMBUS_NEW_TAB_REQUEST, WM_RHOMBUS_TAB_UPDATED,
     attach_tab_handlers, clear_all_cookies, create_tab_controller, init_environment, load_html,
-    navigate_webview, update_controller_bounds,
+    navigate_webview, set_controller_bg_color, update_controller_bounds,
 };
 use crate::pages::{
     build_bookmarks_html, build_cookies_html, build_history_html, build_settings_html,
@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
     EndPaint, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, PS_SOLID, ReleaseDC,
-    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
     DT_CENTER, DT_SINGLELINE, DT_VCENTER,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -255,11 +255,17 @@ impl RhombusApp {
         }
         self.edit_brush = unsafe { CreateSolidBrush(COLORREF(self.palette.omnibox_bg.to_colorref())) };
         self.apply_dwm_attributes();
+        let bg = self.palette.tab_strip_bg;
+        for tab in &self.tabs {
+            if let Some(ctrl) = &tab.controller {
+                set_controller_bg_color(ctrl, bg);
+            }
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.omnibox), None, true);
         }
         self.storage.save_settings(&self.settings);
-        self.request_paint();
+        self.request_full_paint();
     }
 
     fn refresh_theme(&mut self) {
@@ -351,6 +357,12 @@ impl RhombusApp {
         }
     }
 
+    fn request_full_paint(&mut self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     fn start_animation(&mut self) {
         // In Potato PC mode, skip chrome animation ticks to minimize CPU/GPU usage.
         if self.settings.potato_mode {
@@ -439,6 +451,7 @@ impl RhombusApp {
             active_index: self.active_index,
             hover: self.hover,
             is_maximized: is_max,
+            window_height: h as f32,
             omnibox_focused: self.omnibox_focus.value,
             load_progress: self.load_progress.value,
             load_bar_alpha: self.load_bar_alpha.value,
@@ -466,11 +479,21 @@ impl RhombusApp {
         };
         if tab.controller.is_none() {
             let tab_id = tab.id;
-            create_tab_controller(&env, self.hwnd, tab_id, Rc::clone(&self.pending));
+            create_tab_controller(
+                &env,
+                self.hwnd,
+                tab_id,
+                self.palette.tab_strip_bg,
+                Rc::clone(&self.pending),
+            );
         }
     }
 
     fn on_minimize(&mut self) {
+        // Hide floating tooltip and reset hover state so no topmost popup lingers.
+        self.hide_tooltip();
+        self.hover = HitTarget::None;
+        self.tracking_mouse = false;
         // Pause active animation timer and hide WebView2 cleanly while minimized.
         if self.anim_running {
             self.anim_running = false;
@@ -486,7 +509,8 @@ impl RhombusApp {
     }
 
     fn on_restore(&mut self) {
-        self.renderer.invalidate_target();
+        self.hide_tooltip();
+        self.tracking_mouse = false;
         self.relayout();
     }
 
@@ -539,7 +563,9 @@ impl RhombusApp {
                 self.tabs[idx].webview = Some(wv);
                 self.tabs[idx].memory_state = TabMemoryState::Active;
                 self.tabs[idx].last_active = Instant::now();
-                if let Some(w) = &self.tabs[idx].webview {
+                if url.starts_with("rhombus://") && url != "rhombus://newtab" {
+                    self.navigate_tab_to(idx, &url);
+                } else if let Some(w) = &self.tabs[idx].webview {
                     navigate_webview(w, &url, &palette);
                 }
                 if is_active {
@@ -893,6 +919,9 @@ impl RhombusApp {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_TOOLTIP);
         }
+        if unsafe { IsIconic(self.hwnd) }.as_bool() {
+            return;
+        }
         let target = self.hover;
         let is_loading = self.tabs.get(self.active_index).map(|t| t.is_loading).unwrap_or(false);
         let is_max = unsafe { IsZoomed(self.hwnd) }.as_bool();
@@ -1051,13 +1080,24 @@ impl RhombusApp {
 
     fn new_tab(&mut self, url: String) {
         let id = self.alloc_tab_id();
-        let title = if url == "rhombus://newtab" {
-            "New Tab".to_string()
-        } else {
-            url.clone()
+        let title = match url.as_str() {
+            "rhombus://newtab" => "New Tab".to_string(),
+            "rhombus://settings" => "Settings".to_string(),
+            "rhombus://history" => "History".to_string(),
+            "rhombus://bookmarks" => "Bookmarks".to_string(),
+            "rhombus://cookies" => "Cookies".to_string(),
+            _ => url.clone(),
         };
         self.tabs.push(Tab::new(id, url, title));
         self.select_tab(self.tabs.len() - 1);
+    }
+
+    fn open_or_focus_tab(&mut self, url: &str) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.url == url) {
+            self.select_tab(idx);
+        } else {
+            self.new_tab(url.to_string());
+        }
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -1098,10 +1138,19 @@ impl RhombusApp {
             }
         }
         self.active_index = index;
+        let needs_controller = self.tabs[index].controller.is_none();
         self.tabs[index].resume_from_background();
         self.ensure_active_tab_controller();
         self.sync_omnibox_text();
         self.relayout();
+        if needs_controller {
+            // Paint the theme background synchronously so hiding the previous
+            // WebView2 never flashes an uninitialized black frame.
+            self.request_full_paint();
+            unsafe {
+                let _ = UpdateWindow(self.hwnd);
+            }
+        }
         self.start_animation();
     }
 
@@ -1203,30 +1252,41 @@ impl RhombusApp {
 
     fn handle_click(&mut self, target: HitTarget) {
         match target {
-            HitTarget::MinButton => unsafe {
-                let _ = PostMessageW(
-                    Some(self.hwnd),
-                    WM_SYSCOMMAND,
-                    WPARAM(SC_MINIMIZE as usize),
-                    LPARAM(0),
-                );
-            },
-            HitTarget::MaxButton => unsafe {
-                let cmd = if IsZoomed(self.hwnd).as_bool() {
-                    SC_RESTORE
-                } else {
-                    SC_MAXIMIZE
-                };
-                let _ = PostMessageW(
-                    Some(self.hwnd),
-                    WM_SYSCOMMAND,
-                    WPARAM(cmd as usize),
-                    LPARAM(0),
-                );
-            },
-            HitTarget::CloseWindowButton => unsafe {
-                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            },
+            HitTarget::MinButton => {
+                self.hide_tooltip();
+                self.hover = HitTarget::None;
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(self.hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_MINIMIZE as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+            HitTarget::MaxButton => {
+                self.hide_tooltip();
+                self.hover = HitTarget::None;
+                unsafe {
+                    let cmd = if IsZoomed(self.hwnd).as_bool() {
+                        SC_RESTORE
+                    } else {
+                        SC_MAXIMIZE
+                    };
+                    let _ = PostMessageW(
+                        Some(self.hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM(cmd as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+            HitTarget::CloseWindowButton => {
+                self.hide_tooltip();
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
             HitTarget::NewTabButton => self.new_tab("rhombus://newtab".into()),
             HitTarget::Tab(i) => self.select_tab(i),
             HitTarget::TabClose(i) => self.close_tab(i),
@@ -1261,14 +1321,14 @@ impl RhombusApp {
                 let _ = SetFocus(Some(self.omnibox));
             },
             HitTarget::PotatoButton => self.toggle_potato_mode(),
-            HitTarget::HistoryButton => self.navigate_tab_to(self.active_index, "rhombus://history"),
+            HitTarget::HistoryButton => self.open_or_focus_tab("rhombus://history"),
             HitTarget::BookmarkButton => self.toggle_active_bookmark(),
             HitTarget::ShieldButton => self.toggle_shield_for_active_tab(),
-            HitTarget::SettingsButton => self.navigate_tab_to(self.active_index, "rhombus://settings"),
-            HitTarget::CaptionDrag => unsafe {
-                let _ = ReleaseCapture();
-                let _ = SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
-            },
+            HitTarget::SettingsButton => self.open_or_focus_tab("rhombus://settings"),
+            HitTarget::CaptionDrag => {
+                // Handled outside `with_app` in WM_LBUTTONDOWN so Windows' modal
+                // snap/drag loop never holds a mutable borrow on APP.
+            }
             HitTarget::None => {}
         }
     }
@@ -1304,18 +1364,18 @@ impl RhombusApp {
                     return true;
                 }
                 0x48 => {
-                    // Ctrl+H: open history
-                    self.navigate_tab_to(self.active_index, "rhombus://history");
+                    // Ctrl+H: open or focus history tab
+                    self.open_or_focus_tab("rhombus://history");
                     return true;
                 }
                 0xBC => {
-                    // Ctrl+,: open settings
-                    self.navigate_tab_to(self.active_index, "rhombus://settings");
+                    // Ctrl+,: open or focus settings tab
+                    self.open_or_focus_tab("rhombus://settings");
                     return true;
                 }
                 0x42 if shift => {
-                    // Ctrl+Shift+B: open bookmarks
-                    self.navigate_tab_to(self.active_index, "rhombus://bookmarks");
+                    // Ctrl+Shift+B: open or focus bookmarks tab
+                    self.open_or_focus_tab("rhombus://bookmarks");
                     return true;
                 }
                 0x52 => {
@@ -1695,11 +1755,38 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut start_drag = false;
             with_app(|app| {
                 let target = app.layout.hit_test(x, y);
-                app.handle_click(target);
+                if target == HitTarget::CaptionDrag {
+                    app.hide_tooltip();
+                    start_drag = true;
+                } else {
+                    app.handle_click(target);
+                }
             });
+            // Run the modal HTCAPTION drag/snap loop OUTSIDE the APP borrow so
+            // WM_SIZE (SIZE_MAXIMIZED / SIZE_RESTORED) always executes relayout().
+            if start_drag {
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        Some(WPARAM(HTCAPTION as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
             return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                with_app(|app| {
+                    app.hide_tooltip();
+                    app.tracking_mouse = false;
+                });
+            }
         }
         WM_MBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
     COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
@@ -16,7 +16,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationStartingEventArgs,
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2WebResourceRequestedEventArgs,
@@ -121,11 +121,28 @@ pub fn init_environment(
     }
 }
 
+/// Sets the WebView2 controller's default background color so new tabs and
+/// page transitions match the active theme instead of flashing white.
+pub fn set_controller_bg_color(ctrl: &ICoreWebView2Controller, bg: crate::theme::Rgba) {
+    if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
+        let color = COREWEBVIEW2_COLOR {
+            A: 255,
+            R: (bg.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            G: (bg.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            B: (bg.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        };
+        unsafe {
+            let _ = ctrl2.SetDefaultBackgroundColor(color);
+        }
+    }
+}
+
 /// Requests creation of a WebView2 controller for a specific tab ID.
 pub fn create_tab_controller(
     env: &ICoreWebView2Environment,
     hwnd: HWND,
     tab_id: u64,
+    bg_color: crate::theme::Rgba,
     pending: Rc<RefCell<PendingEvents>>,
 ) {
     let hwnd_val = hwnd.0 as isize;
@@ -133,6 +150,12 @@ pub fn create_tab_controller(
         move |res, ctrl_opt| {
             if res.is_ok() {
                 if let Some(ctrl) = ctrl_opt {
+                    // Hide and paint with theme background immediately so WebView2
+                    // never flashes a white surface before bounds & HTML are set.
+                    unsafe {
+                        let _ = ctrl.SetIsVisible(false);
+                    }
+                    set_controller_bg_color(&ctrl, bg_color);
                     if let Ok(wv) = unsafe { ctrl.CoreWebView2() } {
                         pending.borrow_mut().created_tabs.push((tab_id, ctrl, wv));
                         unsafe {
