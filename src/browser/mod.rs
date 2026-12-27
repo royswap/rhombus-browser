@@ -37,11 +37,10 @@ pub const WM_RHOMBUS_NEW_TAB_REQUEST: u32 = 0x8004;
 pub const WM_RHOMBUS_INTERNAL_NAV: u32 = 0x8005;
 
 /// Balanced, low-RAM & low-GPU Chromium launch flags for WebView2.
-/// Leaves WebView2's default D3D11 compositor active instead of forcing heavy full-page GPU rasterization.
+/// Keeps standard site isolation / browser characteristics intact so verification checks work cleanly.
 pub const BROWSER_ARGS: &str = "\
 --process-per-site \
---renderer-process-limit=2 \
---disable-site-isolation-trials \
+--renderer-process-limit=3 \
 --disk-cache-size=67108864 \
 --media-cache-size=33554432 \
 --js-flags=--optimize-for-size \
@@ -302,9 +301,53 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
                             return Ok(());
                         }
 
+                        // Block malicious/ad top-level redirects before navigation commits.
+                        if uri.starts_with("http://") || uri.starts_with("https://") {
+                            let mut is_redirect = windows::core::BOOL::default();
+                            let _ = unsafe { args.IsRedirected(&mut is_redirect) };
+                            if is_redirect.as_bool() && !crate::adblock::is_verification_url(&uri) {
+                                let source_url = wv_opt
+                                    .as_ref()
+                                    .and_then(|w| {
+                                        let mut spw = PWSTR::null();
+                                        if unsafe { w.Source(&mut spw) }.is_ok() && !spw.is_null() {
+                                            let s = unsafe { spw.to_string() }.unwrap_or_default();
+                                            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(spw.0.cast())) };
+                                            Some(s)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or_else(|| uri.clone());
+
+                                let blocked = sink
+                                    .shield
+                                    .write()
+                                    .map(|mut s| s.should_block(&uri, &source_url, "main_frame"))
+                                    .unwrap_or(false);
+                                if blocked {
+                                    unsafe {
+                                        let _ = args.SetCancel(true);
+                                    }
+                                    *sink.blocked_delta.borrow_mut() += 1;
+                                    unsafe {
+                                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                            Some(sink.hwnd),
+                                            WM_RHOMBUS_AD_BLOCKED,
+                                            windows::Win32::Foundation::WPARAM(sink.tab_id as usize),
+                                            windows::Win32::Foundation::LPARAM(0),
+                                        );
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+
                         *sink.loading.borrow_mut() = Some(true);
                         if let Some(w) = wv_opt {
-                            if uri.starts_with("http://") || uri.starts_with("https://") {
+                            if (uri.starts_with("http://") || uri.starts_with("https://"))
+                                && !crate::adblock::is_verification_url(&uri)
+                            {
                                 let css_opt = sink
                                     .shield
                                     .read()
@@ -349,11 +392,11 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
         }
     }
 
-    // 9. NewWindowRequested -> open as a new tab inside Rhombus instead of a popup window
+    // 9. NewWindowRequested -> block ad popups/redirects; open legitimate links as a new tab
     {
         let sink = Rc::clone(&sink);
         let handler = NewWindowRequestedEventHandler::create(Box::new(
-            move |_, args_opt: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
+            move |wv_opt, args_opt: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
                 if let Some(args) = args_opt {
                     let mut pw = PWSTR::null();
                     if unsafe { args.Uri(&mut pw) }.is_ok() && !pw.is_null() {
@@ -363,6 +406,39 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
                             unsafe {
                                 let _ = args.SetHandled(true);
                             }
+                            let source_url = wv_opt
+                                .as_ref()
+                                .and_then(|w| {
+                                    let mut spw = PWSTR::null();
+                                    if unsafe { w.Source(&mut spw) }.is_ok() && !spw.is_null() {
+                                        let s = unsafe { spw.to_string() }.unwrap_or_default();
+                                        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(spw.0.cast())) };
+                                        Some(s)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_else(|| uri.clone());
+
+                            let is_ad_popup = sink
+                                .shield
+                                .write()
+                                .map(|mut s| s.should_block(&uri, &source_url, "main_frame"))
+                                .unwrap_or(false);
+
+                            if is_ad_popup {
+                                *sink.blocked_delta.borrow_mut() += 1;
+                                unsafe {
+                                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                        Some(sink.hwnd),
+                                        WM_RHOMBUS_AD_BLOCKED,
+                                        windows::Win32::Foundation::WPARAM(sink.tab_id as usize),
+                                        windows::Win32::Foundation::LPARAM(0),
+                                    );
+                                }
+                                return Ok(());
+                            }
+
                             sink.pending.borrow_mut().new_tab_urls.push(uri);
                             unsafe {
                                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -433,12 +509,17 @@ fn handle_web_resource_requested(
         .unwrap_or(false);
 
     if blocked {
+        let (status, reason, headers) = match req_type {
+            "script" => (200, "OK", "Content-Type: application/javascript\r\nCache-Control: no-store"),
+            "stylesheet" => (200, "OK", "Content-Type: text/css\r\nCache-Control: no-store"),
+            _ => (204, "No Content", "Cache-Control: no-store"),
+        };
         if let Ok(resp) = unsafe {
             sink.env.CreateWebResourceResponse(
                 None,
-                403,
-                &HSTRING::from("Blocked by Rhombus Shield"),
-                &HSTRING::from("Content-Type: text/plain\r\nCache-Control: no-store"),
+                status,
+                &HSTRING::from(reason),
+                &HSTRING::from(headers),
             )
         } {
             unsafe {

@@ -9,6 +9,25 @@ use std::fs;
 use std::path::Path;
 
 const DEFAULT_FILTERS: &str = include_str!("../../assets/default_filters.txt");
+const CACHE_VERSION: &str = "v2";
+
+/// Essential verification/auth domains that our ad blocker & cosmetic injector
+/// must never interfere with (prevents broken human-check loops).
+pub fn is_verification_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    const EXEMPT: &[&str] = &[
+        "challenges.cloudflare.com",
+        "/cdn-cgi/challenge-platform/",
+        "/cdn-cgi/rum",
+        "hcaptcha.com",
+        "recaptcha.net",
+        "google.com/recaptcha",
+        "gstatic.com/recaptcha",
+        "arkoselabs.com",
+        "funcaptcha.com",
+    ];
+    EXEMPT.iter().any(|p| lower.contains(p))
+}
 
 pub struct ShieldEngine {
     engine: Engine,
@@ -18,18 +37,27 @@ pub struct ShieldEngine {
 }
 
 impl ShieldEngine {
-    /// Loads the compiled filter engine from `cache_path` if available,
-    /// otherwise compiles the bundled starter rules and writes the binary cache.
+    /// Loads the compiled filter engine from `cache_path` if version matches,
+    /// otherwise compiles the bundled rules and writes the binary cache.
     pub fn load_or_init(cache_path: &Path, enabled: bool, allowlist: HashSet<String>) -> Self {
-        let engine = if let Ok(bytes) = fs::read(cache_path) {
-            let mut eng = Engine::default();
-            if eng.deserialize(&bytes).is_ok() {
-                eng
+        let ver_path = cache_path.with_extension("ver");
+        let version_ok = fs::read_to_string(&ver_path)
+            .map(|v| v.trim() == CACHE_VERSION)
+            .unwrap_or(false);
+
+        let engine = if version_ok {
+            if let Ok(bytes) = fs::read(cache_path) {
+                let mut eng = Engine::default();
+                if eng.deserialize(&bytes).is_ok() {
+                    eng
+                } else {
+                    Self::compile_and_cache(DEFAULT_FILTERS, cache_path, &ver_path)
+                }
             } else {
-                Self::compile_and_cache(DEFAULT_FILTERS, cache_path)
+                Self::compile_and_cache(DEFAULT_FILTERS, cache_path, &ver_path)
             }
         } else {
-            Self::compile_and_cache(DEFAULT_FILTERS, cache_path)
+            Self::compile_and_cache(DEFAULT_FILTERS, cache_path, &ver_path)
         };
 
         Self {
@@ -51,7 +79,7 @@ impl ShieldEngine {
         }
     }
 
-    fn compile_and_cache(rules: &str, cache_path: &Path) -> Engine {
+    fn compile_and_cache(rules: &str, cache_path: &Path, ver_path: &Path) -> Engine {
         let mut set = FilterSet::new(false);
         set.add_filter_list(rules.to_string(), ParseOptions::default());
         let engine = Engine::new_with_filter_set(set);
@@ -60,6 +88,7 @@ impl ShieldEngine {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::write(cache_path, bytes);
+        let _ = fs::write(ver_path, CACHE_VERSION);
         engine
     }
 
@@ -90,6 +119,10 @@ impl ShieldEngine {
         if !self.enabled {
             return false;
         }
+        // Never block legitimate verification/challenge widgets so checks don't loop.
+        if is_verification_url(request_url) || is_verification_url(source_url) {
+            return false;
+        }
         if let Some(host) = crate::storage::extract_host(source_url) {
             if self.is_site_paused(&host) {
                 return false;
@@ -109,7 +142,7 @@ impl ShieldEngine {
 
     /// Returns cosmetic CSS hiding rules to inject cleanly before page layout.
     pub fn cosmetic_hide_css(&self, page_url: &str) -> Option<String> {
-        if !self.enabled {
+        if !self.enabled || is_verification_url(page_url) {
             return None;
         }
         if let Some(host) = crate::storage::extract_host(page_url) {
@@ -289,6 +322,22 @@ mod tests {
             "https://example.com/article",
             "script"
         ));
+    }
+
+    #[test]
+    fn never_blocks_verification_widgets() {
+        let mut shield = ShieldEngine::from_filter_text(DEFAULT_FILTERS);
+        assert!(!shield.should_block(
+            "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            "https://example.com/",
+            "script"
+        ));
+        assert!(!shield.should_block(
+            "https://example.com/cdn-cgi/challenge-platform/scripts/jsd/main.js",
+            "https://example.com/",
+            "script"
+        ));
+        assert!(shield.cosmetic_hide_css("https://challenges.cloudflare.com/").is_none());
     }
 
     #[test]

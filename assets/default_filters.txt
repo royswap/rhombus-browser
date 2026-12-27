@@ -49,6 +49,33 @@
 ||adsterra.com^
 ||onclickalgo.com^
 ||carbonads.net^
+||popunder.net^
+||popmyads.com^
+||hilltopads.com^
+||richads.com^
+||clickadu.com^
+||trafficstars.com^
+||adcash.com^
+||juicyads.com^
+||zeroredirect.com^
+||directrev.com^
+||admaven.com^
+||monetag.com^
+||effectivegatecpm.com^
+||highperformanceformat.com^
+||profitabledisplaynetwork.com^
+||topcreativeformat.com^
+||tsyndicate.com^
+||bidgear.com^
+||mgid.com^
+||evadav.com^
+||galaksion.com^
+||rollerads.com^
+||pushground.com^
+||kadam.net^
+||adspyglass.com^
+||a-ads.com^
+||coinzilla.com^
 
 ! Analytics & trackers
 ||google-analytics.com^
