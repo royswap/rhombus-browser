@@ -25,6 +25,7 @@ pub enum HitTarget {
     ReloadButton,
     Omnibox,
     PotatoButton,
+    DownloadsButton,
     HistoryButton,
     BookmarkButton,
     ShieldButton,
@@ -50,6 +51,7 @@ pub struct ChromeLayout {
     pub omnibox_rect: D2D_RECT_F,
     pub omnibox_edit_rect: (i32, i32, i32, i32),
     pub potato_btn: D2D_RECT_F,
+    pub downloads_btn: D2D_RECT_F,
     pub history_btn: D2D_RECT_F,
     pub bookmark_btn: D2D_RECT_F,
     pub shield_btn: D2D_RECT_F,
@@ -130,10 +132,16 @@ impl ChromeLayout {
             bookmark_btn.left - 4.0 * s,
             btn_y + btn_s,
         );
-        let potato_btn = rect(
+        let downloads_btn = rect(
             history_btn.left - 4.0 * s - btn_s,
             btn_y,
             history_btn.left - 4.0 * s,
+            btn_y + btn_s,
+        );
+        let potato_btn = rect(
+            downloads_btn.left - 4.0 * s - btn_s,
+            btn_y,
+            downloads_btn.left - 4.0 * s,
             btn_y + btn_s,
         );
 
@@ -169,6 +177,7 @@ impl ChromeLayout {
             omnibox_rect,
             omnibox_edit_rect,
             potato_btn,
+            downloads_btn,
             history_btn,
             bookmark_btn,
             shield_btn,
@@ -222,6 +231,9 @@ impl ChromeLayout {
         }
         if hit(self.history_btn, x, y) {
             return HitTarget::HistoryButton;
+        }
+        if hit(self.downloads_btn, x, y) {
+            return HitTarget::DownloadsButton;
         }
         if hit(self.potato_btn, x, y) {
             return HitTarget::PotatoButton;
@@ -464,6 +476,19 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
         &renderer.font_emoji,
         "🥔",
         layout.potato_btn,
+        p.icon_color,
+    );
+
+    // Downloads button (down-arrow tray glyph)
+    if state.hover == HitTarget::DownloadsButton {
+        GpuRenderer::fill_rounded_rect(target, brush, layout.downloads_btn, 15.0 * s, p.icon_hover_bg);
+    }
+    GpuRenderer::draw_text(
+        target,
+        brush,
+        &renderer.font_icon,
+        "\u{E896}",
+        layout.downloads_btn,
         p.icon_color,
     );
 

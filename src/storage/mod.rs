@@ -9,6 +9,20 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_HISTORY_ENTRIES: usize = 1000;
+const MAX_DOWNLOAD_ENTRIES: usize = 500;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadEntry {
+    pub id: u64,
+    pub filename: String,
+    pub url: String,
+    pub path: String,
+    pub total_bytes: u64,
+    pub received_bytes: u64,
+    /// One of `"in_progress"`, `"completed"`, `"interrupted"`, `"canceled"`.
+    pub state: String,
+    pub timestamp: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bookmark {
@@ -112,6 +126,10 @@ impl AppStorage {
         self.data_dir.join("history.json")
     }
 
+    fn downloads_path(&self) -> PathBuf {
+        self.data_dir.join("downloads.json")
+    }
+
     pub fn load_settings(&self) -> Settings {
         fs::read_to_string(self.settings_path())
             .ok()
@@ -149,6 +167,61 @@ impl AppStorage {
         if let Ok(json) = serde_json::to_string_pretty(history) {
             let _ = fs::write(self.history_path(), json);
         }
+    }
+
+    pub fn load_downloads(&self) -> Vec<DownloadEntry> {
+        fs::read_to_string(self.downloads_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_downloads(&self, downloads: &[DownloadEntry]) {
+        if let Ok(json) = serde_json::to_string_pretty(downloads) {
+            let _ = fs::write(self.downloads_path(), json);
+        }
+    }
+}
+
+/// Inserts or updates a download entry (newest first).
+pub fn upsert_download(downloads: &mut Vec<DownloadEntry>, entry: DownloadEntry) {
+    if let Some(existing) = downloads.iter_mut().find(|d| d.id == entry.id) {
+        if !entry.filename.is_empty() {
+            existing.filename = entry.filename;
+        }
+        if !entry.path.is_empty() {
+            existing.path = entry.path;
+        }
+        if !entry.url.is_empty() {
+            existing.url = entry.url;
+        }
+        if entry.total_bytes > 0 {
+            existing.total_bytes = entry.total_bytes;
+        }
+        existing.received_bytes = entry.received_bytes;
+        existing.state = entry.state;
+        return;
+    }
+    downloads.insert(0, entry);
+    if downloads.len() > MAX_DOWNLOAD_ENTRIES {
+        downloads.truncate(MAX_DOWNLOAD_ENTRIES);
+    }
+}
+
+/// Formats a byte count into a human-readable string (`B`, `KB`, `MB`, `GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -236,7 +309,11 @@ pub fn resolve_omnibox_input(raw: &str, search_template: &str) -> String {
     }
     if matches!(
         lower.as_str(),
-        "rhombus://history" | "rhombus://bookmarks" | "rhombus://cookies" | "rhombus://settings"
+        "rhombus://history"
+            | "rhombus://bookmarks"
+            | "rhombus://cookies"
+            | "rhombus://settings"
+            | "rhombus://downloads"
     ) {
         return lower;
     }

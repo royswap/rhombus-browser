@@ -14,18 +14,20 @@ use crate::adblock::ShieldEngine;
 use crate::animation::SmoothValue;
 use crate::browser::tab::{Tab, TabMemoryState};
 use crate::browser::{
-    PendingEvents, TabEventSink, WM_RHOMBUS_AD_BLOCKED, WM_RHOMBUS_ENV_READY,
-    WM_RHOMBUS_FULLSCREEN, WM_RHOMBUS_INTERNAL_NAV, WM_RHOMBUS_NEW_TAB_REQUEST,
-    WM_RHOMBUS_TAB_UPDATED, attach_tab_handlers, clear_all_cookies, create_tab_controller,
-    init_environment, load_html, navigate_webview, set_controller_bg_color,
+    PendingEvents, TabEventSink, WM_RHOMBUS_AD_BLOCKED, WM_RHOMBUS_DOWNLOAD_UPDATED,
+    WM_RHOMBUS_ENV_READY, WM_RHOMBUS_FULLSCREEN, WM_RHOMBUS_INTERNAL_NAV,
+    WM_RHOMBUS_NEW_TAB_REQUEST, WM_RHOMBUS_TAB_UPDATED, attach_tab_handlers, clear_all_cookies,
+    create_tab_controller, init_environment, load_html, navigate_webview, set_controller_bg_color,
     update_controller_bounds,
 };
 use crate::pages::{
-    build_bookmarks_html, build_cookies_html, build_history_html, build_settings_html,
+    build_bookmarks_html, build_cookies_html, build_downloads_html, build_history_html,
+    build_settings_html,
 };
 use crate::storage::{
-    AppStorage, Bookmark, HistoryEntry, Settings, clear_history_range, extract_host,
+    AppStorage, Bookmark, DownloadEntry, HistoryEntry, Settings, clear_history_range, extract_host,
     percent_decode, push_history, resolve_omnibox_input, toggle_bookmark, unix_now_secs,
+    upsert_download,
 };
 use crate::theme::{Palette, ThemeMode, ThemePreset};
 use crate::ui::renderer::GpuRenderer;
@@ -91,6 +93,7 @@ struct RhombusApp {
     settings: Settings,
     bookmarks: Vec<Bookmark>,
     history: Vec<HistoryEntry>,
+    downloads: Vec<DownloadEntry>,
     shield: Arc<RwLock<ShieldEngine>>,
     update_state: Arc<Mutex<updater::UpdateState>>,
     pending: Rc<RefCell<PendingEvents>>,
@@ -120,6 +123,7 @@ impl RhombusApp {
         let settings = storage.load_settings();
         let bookmarks = storage.load_bookmarks();
         let history = storage.load_history();
+        let downloads = storage.load_downloads();
         let shield = Arc::new(RwLock::new(ShieldEngine::load_or_init(
             &storage.engine_cache_path(),
             settings.adblock_enabled,
@@ -161,6 +165,7 @@ impl RhombusApp {
             settings,
             bookmarks,
             history,
+            downloads,
             shield,
             update_state,
             pending: Rc::new(RefCell::new(PendingEvents::default())),
@@ -759,6 +764,51 @@ impl RhombusApp {
         }
     }
 
+    fn on_downloads_updated(&mut self) {
+        let updates: Vec<DownloadEntry> =
+            self.pending.borrow_mut().download_updates.drain(..).collect();
+        if updates.is_empty() {
+            return;
+        }
+        let mut should_save = false;
+        for u in updates {
+            let is_terminal = u.state != "in_progress";
+            let is_new = !self.downloads.iter().any(|d| d.id == u.id);
+            upsert_download(&mut self.downloads, u);
+            if is_new || is_terminal {
+                should_save = true;
+            }
+        }
+        if should_save {
+            self.storage.save_downloads(&self.downloads);
+        }
+        let active = self.active_index;
+        if self
+            .tabs
+            .get(active)
+            .map(|t| t.url == "rhombus://downloads")
+            .unwrap_or(false)
+        {
+            self.render_downloads_page(active);
+        }
+    }
+
+    fn render_downloads_page(&mut self, index: usize) {
+        let html = build_downloads_html(&self.downloads, &self.palette);
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.url = "rhombus://downloads".into();
+            tab.title = "Downloads".into();
+            tab.blocked_count = 0;
+            if let Some(wv) = &tab.webview {
+                load_html(wv, &html);
+            }
+        }
+        if index == self.active_index {
+            self.sync_omnibox_text();
+        }
+        self.request_paint();
+    }
+
     fn render_settings_page(&mut self, index: usize, warp_message: Option<&str>) {
         let warp_status = crate::warp::query_status();
         let upd = self
@@ -914,7 +964,68 @@ impl RhombusApp {
             self.navigate_tab_to(index, "rhombus://history");
             return;
         }
+        if target == "rhombus://clear-downloads" {
+            self.downloads.clear();
+            self.storage.save_downloads(&self.downloads);
+            self.render_downloads_page(index);
+            return;
+        }
+        if let Some(rest) = target.strip_prefix("rhombus://remove-download?id=") {
+            if let Ok(id) = rest.parse::<u64>() {
+                self.downloads.retain(|d| d.id != id);
+                self.storage.save_downloads(&self.downloads);
+            }
+            self.render_downloads_page(index);
+            return;
+        }
+        if let Some(rest) = target.strip_prefix("rhombus://open-download?id=") {
+            if let Ok(id) = rest.parse::<u64>() {
+                if let Some(path) = self
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.path.clone())
+                {
+                    if !path.is_empty() && std::path::Path::new(&path).exists() {
+                        use std::os::windows::process::CommandExt;
+                        let escaped = path.replace('\'', "''");
+                        let _ = std::process::Command::new("powershell.exe")
+                            .args([
+                                "-NoProfile",
+                                "-WindowStyle",
+                                "Hidden",
+                                "-Command",
+                                &format!("Start-Process -FilePath '{escaped}'"),
+                            ])
+                            .creation_flags(0x0800_0000)
+                            .spawn();
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(rest) = target.strip_prefix("rhombus://show-download?id=") {
+            if let Ok(id) = rest.parse::<u64>() {
+                if let Some(path) = self
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.path.clone())
+                {
+                    if !path.is_empty() {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(format!("/select,{path}"))
+                            .spawn();
+                    }
+                }
+            }
+            return;
+        }
         match target {
+            "rhombus://downloads" => {
+                self.render_downloads_page(index);
+                return;
+            }
             "rhombus://clear-cookies" => {
                 if let Some(wv) = self.tabs.get(index).and_then(|t| t.webview.as_ref()) {
                     clear_all_cookies(wv);
@@ -992,6 +1103,7 @@ impl RhombusApp {
                 | HitTarget::ForwardButton
                 | HitTarget::ReloadButton
                 | HitTarget::PotatoButton
+                | HitTarget::DownloadsButton
                 | HitTarget::HistoryButton
                 | HitTarget::BookmarkButton
                 | HitTarget::ShieldButton
@@ -1047,6 +1159,7 @@ impl RhombusApp {
                 },
                 Some((self.layout.potato_btn.left - 80.0, self.layout.potato_btn.bottom + 6.0)),
             ),
+            HitTarget::DownloadsButton => ("Downloads (Ctrl+J)", Some((self.layout.downloads_btn.left - 34.0, self.layout.downloads_btn.bottom + 6.0))),
             HitTarget::HistoryButton => ("History (Ctrl+H)", Some((self.layout.history_btn.left - 24.0, self.layout.history_btn.bottom + 6.0))),
             HitTarget::BookmarkButton => (
                 if is_bookmarked { "Remove bookmark (Ctrl+D)" } else { "Bookmark (Ctrl+D)" },
@@ -1181,6 +1294,7 @@ impl RhombusApp {
             "rhombus://history" => "History".to_string(),
             "rhombus://bookmarks" => "Bookmarks".to_string(),
             "rhombus://cookies" => "Cookies".to_string(),
+            "rhombus://downloads" => "Downloads".to_string(),
             _ => url.clone(),
         };
         self.tabs.push(Tab::new(id, url, title));
@@ -1350,6 +1464,7 @@ impl RhombusApp {
         self.storage.save_settings(&self.settings);
         self.storage.save_bookmarks(&self.bookmarks);
         self.storage.save_history(&self.history);
+        self.storage.save_downloads(&self.downloads);
     }
 
     fn handle_click(&mut self, target: HitTarget) {
@@ -1423,6 +1538,7 @@ impl RhombusApp {
                 let _ = SetFocus(Some(self.omnibox));
             },
             HitTarget::PotatoButton => self.toggle_potato_mode(),
+            HitTarget::DownloadsButton => self.open_or_focus_tab("rhombus://downloads"),
             HitTarget::HistoryButton => self.open_or_focus_tab("rhombus://history"),
             HitTarget::BookmarkButton => self.toggle_active_bookmark(),
             HitTarget::ShieldButton => self.toggle_shield_for_active_tab(),
@@ -1468,6 +1584,11 @@ impl RhombusApp {
                 0x48 => {
                     // Ctrl+H: open or focus history tab
                     self.open_or_focus_tab("rhombus://history");
+                    return true;
+                }
+                0x4A => {
+                    // Ctrl+J: open or focus downloads tab
+                    self.open_or_focus_tab("rhombus://downloads");
                     return true;
                 }
                 0xBC => {
@@ -1956,6 +2077,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_RHOMBUS_INTERNAL_NAV => {
             with_app(|app| app.on_internal_nav());
+            return LRESULT(0);
+        }
+        WM_RHOMBUS_DOWNLOAD_UPDATED => {
+            with_app(|app| app.on_downloads_updated());
             return LRESULT(0);
         }
         WM_RHOMBUS_FULLSCREEN => {

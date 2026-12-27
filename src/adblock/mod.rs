@@ -535,6 +535,7 @@ pub fn build_newtab_html(palette: &crate::theme::Palette) -> String {
     <div class="hint">
       <a href="rhombus://bookmarks" style="color:inherit;text-decoration:none;">Bookmarks</a> &bull;
       <a href="rhombus://history" style="color:inherit;text-decoration:none;">History</a> &bull;
+      <a href="rhombus://downloads" style="color:inherit;text-decoration:none;">Downloads</a> &bull;
       <a href="rhombus://cookies" style="color:inherit;text-decoration:none;">Cookies</a> &bull;
       <a href="rhombus://settings" style="color:inherit;text-decoration:none;">Settings</a> &bull;
       Ad Shield active

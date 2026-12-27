@@ -1,7 +1,10 @@
 //! Built-in inline HTML pages for Rhombus (`bookmarks`, `history`, `cookies`, `settings`).
 //! Zero network, zero background processes, instant render, matches active theme palette.
 
-use crate::storage::{Bookmark, HistoryEntry, SEARCH_ENGINES, Settings, url_encode_query};
+use crate::storage::{
+    Bookmark, DownloadEntry, HistoryEntry, SEARCH_ENGINES, Settings, format_bytes,
+    url_encode_query,
+};
 use crate::theme::{Palette, ThemePreset};
 use crate::updater::{CURRENT_VERSION, UpdateState};
 use crate::warp::{WARP_PROXY_PORT, WarpStatus};
@@ -44,8 +47,20 @@ fn page_shell(
     action_html: &str,
     body_html: &str,
     palette: &Palette,
+    show_nav: bool,
 ) -> String {
     let c = ThemeColors::from_palette(palette);
+    let nav_html = if show_nav {
+        r#"<div class="nav">
+      <a class="btn" href="rhombus://bookmarks">Bookmarks</a>
+      <a class="btn" href="rhombus://history">History</a>
+      <a class="btn" href="rhombus://downloads">Downloads</a>
+      <a class="btn" href="rhombus://cookies">Cookies</a>
+      <a class="btn" href="rhombus://settings">Settings</a>
+    </div>"#
+    } else {
+        ""
+    };
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -236,13 +251,7 @@ fn page_shell(
       </div>
       {action_html}
     </header>
-    <div class="nav">
-      <a class="btn" href="rhombus://newtab">New Tab</a>
-      <a class="btn" href="rhombus://bookmarks">Bookmarks</a>
-      <a class="btn" href="rhombus://history">History</a>
-      <a class="btn" href="rhombus://cookies">Cookies</a>
-      <a class="btn" href="rhombus://settings">Settings</a>
-    </div>
+    {nav_html}
     {body_html}
   </div>
 </body>
@@ -255,6 +264,102 @@ fn page_shell(
         accent = c.accent,
         success = c.success,
     )
+}
+
+pub fn build_downloads_html(downloads: &[DownloadEntry], palette: &Palette) -> String {
+    let c = ThemeColors::from_palette(palette);
+    let action = if downloads.is_empty() {
+        String::new()
+    } else {
+        r#"<a class="btn btn-danger" href="rhombus://clear-downloads">Clear list</a>"#.to_string()
+    };
+
+    let body = if downloads.is_empty() {
+        r#"<div class="list"><div class="empty">No downloads yet. Files you download in Rhombus will appear here.</div></div>"#.to_string()
+    } else {
+        let mut rows = String::with_capacity(downloads.len() * 360);
+        for d in downloads {
+            let name = escape_html(if d.filename.is_empty() {
+                "download"
+            } else {
+                &d.filename
+            });
+            let url = escape_html(&d.url);
+            let (badge_label, badge_class) = match d.state.as_str() {
+                "completed" => ("Completed", "badge on"),
+                "in_progress" => ("Downloading…", "badge"),
+                "canceled" => ("Canceled", "badge"),
+                _ => ("Interrupted", "badge"),
+            };
+            let size_text = if d.total_bytes > 0 {
+                if d.state == "in_progress" {
+                    format!("{} / {}", format_bytes(d.received_bytes), format_bytes(d.total_bytes))
+                } else {
+                    format_bytes(d.total_bytes)
+                }
+            } else if d.received_bytes > 0 {
+                format_bytes(d.received_bytes)
+            } else {
+                String::new()
+            };
+            let progress_html = if d.state == "in_progress" {
+                let pct = if d.total_bytes > 0 {
+                    ((d.received_bytes as f64 / d.total_bytes as f64) * 100.0).clamp(2.0, 100.0)
+                } else {
+                    35.0
+                };
+                format!(
+                    r#"<div style="height:4px;border-radius:999px;background:{border};margin-top:8px;overflow:hidden;"><div style="height:100%;width:{pct:.1}%;background:{accent};transition:width 0.2s ease;"></div></div>"#,
+                    border = c.border,
+                    accent = c.accent
+                )
+            } else {
+                String::new()
+            };
+            let actions_html = if d.state == "completed" {
+                format!(
+                    r#"<div class="row" style="margin-top:10px;">
+                        <a class="btn btn-accent" href="rhombus://open-download?id={id}">Open</a>
+                        <a class="btn" href="rhombus://show-download?id={id}">Show in folder</a>
+                        <a class="btn btn-danger" href="rhombus://remove-download?id={id}">Remove</a>
+                    </div>"#,
+                    id = d.id
+                )
+            } else {
+                format!(
+                    r#"<div class="row" style="margin-top:10px;">
+                        <a class="btn btn-danger" href="rhombus://remove-download?id={id}">Remove</a>
+                    </div>"#,
+                    id = d.id
+                )
+            };
+            rows.push_str(&format!(
+                r#"<div class="item" style="cursor:default;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                        <div class="item-title" style="word-break:break-all;">{name}</div>
+                        <span class="{badge_class}">{badge_label}</span>
+                    </div>
+                    <div class="item-url">{url}</div>
+                    {size_line}
+                    {progress_html}
+                    {actions_html}
+                </div>"#,
+                size_line = if size_text.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<div class="sub" style="margin-top:4px;">{}</div>"#, escape_html(&size_text))
+                }
+            ));
+        }
+        format!(r#"<div class="list">{rows}</div>"#)
+    };
+
+    let count_label = format!(
+        "{} file{} tracked by Rhombus Browser",
+        downloads.len(),
+        if downloads.len() == 1 { "" } else { "s" }
+    );
+    page_shell("Downloads", &count_label, &action, &body, palette, false)
 }
 
 pub fn build_bookmarks_html(bookmarks: &[Bookmark], palette: &Palette) -> String {
@@ -281,6 +386,7 @@ pub fn build_bookmarks_html(bookmarks: &[Bookmark], palette: &Palette) -> String
         "",
         &body,
         palette,
+        true,
     )
 }
 
@@ -333,6 +439,7 @@ pub fn build_history_html(history: &[HistoryEntry], palette: &Palette) -> String
         &action_html,
         &body,
         palette,
+        false,
     )
 }
 
@@ -344,6 +451,7 @@ pub fn build_cookies_html(palette: &Palette) -> String {
         r#"<a class="btn btn-danger" href="rhombus://clear-cookies">Clear All Cookies</a>"#,
         body,
         palette,
+        true,
     )
 }
 
@@ -600,5 +708,6 @@ pub fn build_settings_html(
         "",
         &body,
         palette,
+        true,
     )
 }

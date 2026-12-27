@@ -8,7 +8,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
     COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
@@ -16,17 +18,19 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationStartingEventArgs,
-    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
-    ICoreWebView2WebResourceRequestedEventArgs,
-    ICoreWebView2_22,
+    ICoreWebView2Controller2, ICoreWebView2DownloadOperation,
+    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2NavigationCompletedEventArgs,
+    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NewWindowRequestedEventArgs,
+    ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2WebResourceRequestedEventArgs,
+    ICoreWebView2_22, ICoreWebView2_4,
 };
 use webview2_com::{
     ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, HistoryChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    DocumentTitleChangedEventHandler, BytesReceivedChangedEventHandler,
+    StateChangedEventHandler, DownloadStartingEventHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, SourceChangedEventHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
@@ -40,6 +44,7 @@ pub const WM_RHOMBUS_ENV_READY: u32 = 0x8003;
 pub const WM_RHOMBUS_NEW_TAB_REQUEST: u32 = 0x8004;
 pub const WM_RHOMBUS_INTERNAL_NAV: u32 = 0x8005;
 pub const WM_RHOMBUS_FULLSCREEN: u32 = 0x8008;
+pub const WM_RHOMBUS_DOWNLOAD_UPDATED: u32 = 0x8009;
 
 /// Balanced, low-RAM & low-GPU Chromium launch flags for WebView2.
 /// Keeps standard site isolation / browser characteristics intact so verification checks work cleanly.
@@ -66,6 +71,7 @@ pub struct PendingEvents {
     pub new_tab_urls: Vec<String>,
     pub internal_navs: Vec<(u64, String)>,
     pub created_tabs: Vec<(u64, ICoreWebView2Controller, ICoreWebView2)>,
+    pub download_updates: Vec<crate::storage::DownloadEntry>,
 }
 
 /// Initializes the single shared `CoreWebView2Environment` asynchronously.
@@ -599,6 +605,155 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
         unsafe {
             let _ = wv.add_ContainsFullScreenElementChanged(&handler, &mut token);
         }
+    }
+
+    // 12. Download tracking (ICoreWebView2_4::add_DownloadStarting)
+    if let Ok(wv4) = wv.cast::<ICoreWebView2_4>() {
+        let sink = Rc::clone(&sink);
+        let handler = DownloadStartingEventHandler::create(Box::new(
+            move |_, args_opt: Option<ICoreWebView2DownloadStartingEventArgs>| {
+                let Some(args) = args_opt else {
+                    return Ok(());
+                };
+                let Ok(op) = (unsafe { args.DownloadOperation() }) else {
+                    return Ok(());
+                };
+                let id = crate::storage::unix_now_secs()
+                    .saturating_mul(1000)
+                    .wrapping_add(
+                        NEXT_DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000,
+                    );
+                let mut result_path = String::new();
+                let mut pw = PWSTR::null();
+                if unsafe { args.ResultFilePath(&mut pw) }.is_ok() && !pw.is_null() {
+                    result_path = unsafe { pw.to_string() }.unwrap_or_default();
+                    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+                }
+                let entry = snapshot_download(id, &op, &result_path);
+                sink.pending.borrow_mut().download_updates.push(entry);
+                post_download_update(sink.hwnd);
+
+                // Track live progress changes
+                {
+                    let sink = Rc::clone(&sink);
+                    let path_clone = result_path.clone();
+                    let handler = BytesReceivedChangedEventHandler::create(
+                        Box::new(move |op_opt, _| {
+                            if let Some(op) = op_opt {
+                                let entry = snapshot_download(id, &op, &path_clone);
+                                sink.pending.borrow_mut().download_updates.push(entry);
+                                post_download_update(sink.hwnd);
+                            }
+                            Ok(())
+                        }),
+                    );
+                    let mut token = 0i64;
+                    unsafe {
+                        let _ = op.add_BytesReceivedChanged(&handler, &mut token);
+                    }
+                }
+
+                // Track completion / interruption / cancellation
+                {
+                    let sink = Rc::clone(&sink);
+                    let path_clone = result_path.clone();
+                    let handler =
+                        StateChangedEventHandler::create(Box::new(move |op_opt, _| {
+                            if let Some(op) = op_opt {
+                                let entry = snapshot_download(id, &op, &path_clone);
+                                sink.pending.borrow_mut().download_updates.push(entry);
+                                post_download_update(sink.hwnd);
+                            }
+                            Ok(())
+                        }));
+                    let mut token = 0i64;
+                    unsafe {
+                        let _ = op.add_StateChanged(&handler, &mut token);
+                    }
+                }
+
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv4.add_DownloadStarting(&handler, &mut token);
+        }
+    }
+}
+
+static NEXT_DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn snapshot_download(
+    id: u64,
+    op: &ICoreWebView2DownloadOperation,
+    fallback_path: &str,
+) -> crate::storage::DownloadEntry {
+    let mut url = String::new();
+    let mut pw = PWSTR::null();
+    if unsafe { op.Uri(&mut pw) }.is_ok() && !pw.is_null() {
+        url = unsafe { pw.to_string() }.unwrap_or_default();
+        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+    }
+
+    let mut path = String::new();
+    let mut pw = PWSTR::null();
+    if unsafe { op.ResultFilePath(&mut pw) }.is_ok() && !pw.is_null() {
+        path = unsafe { pw.to_string() }.unwrap_or_default();
+        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+    }
+    if path.is_empty() {
+        path = fallback_path.to_string();
+    }
+
+    let filename = std::path::Path::new(&path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            url.split(['?', '#'])
+                .next()
+                .and_then(|u| u.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("download")
+                .to_string()
+        });
+
+    let mut total_bytes = 0i64;
+    let _ = unsafe { op.TotalBytesToReceive(&mut total_bytes) };
+    let mut received_bytes = 0i64;
+    let _ = unsafe { op.BytesReceived(&mut received_bytes) };
+
+    let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+    let _ = unsafe { op.State(&mut st) };
+    let state = match st {
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => "completed",
+        COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS => "in_progress",
+        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => "interrupted",
+        _ => "canceled",
+    }
+    .to_string();
+
+    crate::storage::DownloadEntry {
+        id,
+        filename,
+        url,
+        path,
+        total_bytes: total_bytes.max(0) as u64,
+        received_bytes: received_bytes.max(0) as u64,
+        state,
+        timestamp: crate::storage::unix_now_secs(),
+    }
+}
+
+fn post_download_update(hwnd: HWND) {
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(hwnd),
+            WM_RHOMBUS_DOWNLOAD_UPDATED,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        );
     }
 }
 
