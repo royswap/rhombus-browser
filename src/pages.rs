@@ -163,14 +163,27 @@ pub fn build_history_html(history: &[HistoryEntry], is_dark: bool) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let (bg, fg, _muted, card, border, _accent) = theme_vars(is_dark);
+    let action_html = format!(
+        r#"<div style="position:relative;display:inline-block;">
+  <button class="btn btn-danger" onclick="const m=document.getElementById('clear-menu');m.style.display=m.style.display==='flex'?'none':'flex';">Clear History ▾</button>
+  <div id="clear-menu" style="display:none;flex-direction:column;position:absolute;right:0;top:42px;min-width:170px;background:{card};border:1px solid {border};border-radius:12px;overflow:hidden;box-shadow:0 12px 32px rgba(0,0,0,0.28);z-index:10;">
+    <a class="item" href="rhombus://clear-history?range=1h" style="padding:10px 14px;font-size:13px;color:{fg};">Last hour</a>
+    <a class="item" href="rhombus://clear-history?range=1d" style="padding:10px 14px;font-size:13px;color:{fg};">Last 24 hours</a>
+    <a class="item" href="rhombus://clear-history?range=7d" style="padding:10px 14px;font-size:13px;color:{fg};">Last 7 days</a>
+    <a class="item" href="rhombus://clear-history?range=30d" style="padding:10px 14px;font-size:13px;color:{fg};">Last 30 days</a>
+    <a class="item" href="rhombus://clear-history?range=all" style="padding:10px 14px;font-size:13px;color:#ef4444;background:{bg};">All time</a>
+  </div>
+</div>"#
+    );
     let body = format!(
-        r#"<input class="filter" type="search" placeholder="Filter history..." oninput="const q=this.value.toLowerCase();document.querySelectorAll('.item').forEach(el=>el.style.display=el.dataset.search.includes(q)?'flex':'none');" />
+        r#"<input class="filter" type="search" placeholder="Filter history..." oninput="const q=this.value.toLowerCase();document.querySelectorAll('.list .item').forEach(el=>el.style.display=el.dataset.search.includes(q)?'flex':'none');" />
 <div class="list">{items}</div>"#
     );
     page_shell(
         "History",
         &format!("{} recent visit(s) • Fresh tab session on every launch", history.len()),
-        r#"<a class="btn btn-danger" href="rhombus://clear-history">Clear History</a>"#,
+        &action_html,
         &body,
         is_dark,
     )

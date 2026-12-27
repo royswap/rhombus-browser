@@ -162,6 +162,25 @@ pub fn push_history(history: &mut Vec<HistoryEntry>, url: &str, title: &str) {
     }
 }
 
+/// Removes history entries within the requested duration string (`1h`, `1d`, `7d`, `30d`, `all`).
+pub fn clear_history_range(history: &mut Vec<HistoryEntry>, range: &str, now_secs: u64) {
+    let cutoff_secs = match range {
+        "1h" => Some(3_600),
+        "1d" => Some(86_400),
+        "7d" => Some(604_800),
+        "30d" => Some(2_592_000),
+        "all" => None,
+        _ => return,
+    };
+    match cutoff_secs {
+        None => history.clear(),
+        Some(window) => {
+            let threshold = now_secs.saturating_sub(window);
+            history.retain(|entry| entry.visited_at < threshold);
+        }
+    }
+}
+
 /// Toggles a bookmark for the given URL. Returns `true` if now bookmarked, `false` if removed.
 pub fn toggle_bookmark(bookmarks: &mut Vec<Bookmark>, url: &str, title: &str) -> bool {
     if let Some(pos) = bookmarks.iter().position(|b| b.url == url) {
@@ -308,5 +327,28 @@ mod tests {
         push_history(&mut hist, "https://example.com", "Example Domain");
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].title, "Example Domain");
+    }
+
+    #[test]
+    fn clear_history_by_duration() {
+        let now = 10_000_000u64;
+        let mut hist = vec![
+            HistoryEntry { title: "Recent".into(), url: "https://a.com".into(), visited_at: now - 1_800 },
+            HistoryEntry { title: "Today".into(), url: "https://b.com".into(), visited_at: now - 50_000 },
+            HistoryEntry { title: "Week".into(), url: "https://c.com".into(), visited_at: now - 400_000 },
+            HistoryEntry { title: "Month".into(), url: "https://d.com".into(), visited_at: now - 2_000_000 },
+            HistoryEntry { title: "Old".into(), url: "https://e.com".into(), visited_at: now - 5_000_000 },
+        ];
+        clear_history_range(&mut hist, "1h", now);
+        assert_eq!(hist.len(), 4);
+        clear_history_range(&mut hist, "1d", now);
+        assert_eq!(hist.len(), 3);
+        clear_history_range(&mut hist, "7d", now);
+        assert_eq!(hist.len(), 2);
+        clear_history_range(&mut hist, "30d", now);
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].title, "Old");
+        clear_history_range(&mut hist, "all", now);
+        assert!(hist.is_empty());
     }
 }

@@ -19,8 +19,8 @@ use crate::browser::{
 };
 use crate::pages::{build_bookmarks_html, build_cookies_html, build_history_html};
 use crate::storage::{
-    AppStorage, Bookmark, HistoryEntry, Settings, extract_host, push_history,
-    resolve_omnibox_input, toggle_bookmark,
+    AppStorage, Bookmark, HistoryEntry, Settings, clear_history_range, extract_host, push_history,
+    resolve_omnibox_input, toggle_bookmark, unix_now_secs,
 };
 use crate::theme::{Palette, ThemeMode, detect_system_theme};
 use crate::ui::renderer::GpuRenderer;
@@ -578,13 +578,16 @@ impl RhombusApp {
 
     fn navigate_tab_to(&mut self, index: usize, target: &str) {
         let is_dark = self.is_dark();
+        if let Some(rest) = target.strip_prefix("rhombus://clear-history") {
+            let range = rest
+                .strip_prefix("?range=")
+                .unwrap_or("all");
+            clear_history_range(&mut self.history, range, unix_now_secs());
+            self.storage.save_history(&self.history);
+            self.navigate_tab_to(index, "rhombus://history");
+            return;
+        }
         match target {
-            "rhombus://clear-history" => {
-                self.history.clear();
-                self.storage.save_history(&self.history);
-                self.navigate_tab_to(index, "rhombus://history");
-                return;
-            }
             "rhombus://clear-cookies" => {
                 if let Some(wv) = self.tabs.get(index).and_then(|t| t.webview.as_ref()) {
                     clear_all_cookies(wv);
