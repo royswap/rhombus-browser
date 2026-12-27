@@ -71,15 +71,20 @@ pub fn init_environment(
     hwnd: HWND,
     user_data_dir: &Path,
     potato_mode: bool,
+    warp_enabled: bool,
     pending: Rc<RefCell<PendingEvents>>,
 ) {
     let options: ICoreWebView2EnvironmentOptions = {
         let opts = CoreWebView2EnvironmentOptions::default();
-        let args = if potato_mode {
-            format!("{BROWSER_ARGS} --disable-gpu-compositing")
-        } else {
-            BROWSER_ARGS.to_string()
-        };
+        let mut args = BROWSER_ARGS.to_string();
+        if potato_mode {
+            args.push_str(" --disable-gpu-compositing");
+        }
+        let warp_args = crate::warp::browser_args_for_warp(warp_enabled);
+        if !warp_args.is_empty() {
+            args.push(' ');
+            args.push_str(&warp_args);
+        }
         unsafe {
             let _ = opts.set_additional_browser_arguments(args);
         }
@@ -574,9 +579,9 @@ pub fn clear_all_cookies(wv: &ICoreWebView2) {
     }
 }
 
-pub fn navigate_webview(wv: &ICoreWebView2, url: &str, is_dark: bool) {
+pub fn navigate_webview(wv: &ICoreWebView2, url: &str, palette: &crate::theme::Palette) {
     if url == "rhombus://newtab" || url.is_empty() {
-        let html = build_newtab_html(is_dark);
+        let html = build_newtab_html(palette);
         unsafe {
             let _ = wv.NavigateToString(&HSTRING::from(html));
         }

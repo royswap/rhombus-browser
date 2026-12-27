@@ -1,13 +1,31 @@
-//! Built-in inline HTML pages for Rhombus (`bookmarks`, `history`, `cookies`).
-//! Zero network, zero background processes, instant render, matches system Dark/Light theme.
+//! Built-in inline HTML pages for Rhombus (`bookmarks`, `history`, `cookies`, `settings`).
+//! Zero network, zero background processes, instant render, matches active theme palette.
 
-use crate::storage::{Bookmark, HistoryEntry};
+use crate::storage::{Bookmark, HistoryEntry, SEARCH_ENGINES, Settings, url_encode_query};
+use crate::theme::{Palette, ThemePreset};
+use crate::warp::{WARP_PROXY_PORT, WarpStatus};
 
-fn theme_vars(is_dark: bool) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
-    if is_dark {
-        ("#181A1F", "#ECEFF4", "#8D96AA", "#23262E", "#313644", "#5B9BFF")
-    } else {
-        ("#F3F6FA", "#181B22", "#5F6B80", "#FFFFFF", "#D8E0EC", "#2563EB")
+struct ThemeColors {
+    bg: String,
+    fg: String,
+    muted: String,
+    card: String,
+    border: String,
+    accent: String,
+    success: String,
+}
+
+impl ThemeColors {
+    fn from_palette(p: &Palette) -> Self {
+        Self {
+            bg: p.tab_strip_bg.to_css_hex(),
+            fg: p.text_primary.to_css_hex(),
+            muted: p.text_muted.to_css_hex(),
+            card: p.toolbar_bg.to_css_hex(),
+            border: p.omnibox_border.to_css_hex(),
+            accent: p.accent.to_css_hex(),
+            success: p.shield_active.to_css_hex(),
+        }
     }
 }
 
@@ -19,8 +37,14 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn page_shell(title: &str, subtitle: &str, action_html: &str, body_html: &str, is_dark: bool) -> String {
-    let (bg, fg, muted, card, border, accent) = theme_vars(is_dark);
+fn page_shell(
+    title: &str,
+    subtitle: &str,
+    action_html: &str,
+    body_html: &str,
+    palette: &Palette,
+) -> String {
+    let c = ThemeColors::from_palette(palette);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -36,7 +60,7 @@ fn page_shell(title: &str, subtitle: &str, action_html: &str, body_html: &str, i
     font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
     padding: 36px 24px 64px;
   }}
-  .container {{ max-width: 780px; margin: 0 auto; }}
+  .container {{ max-width: 820px; margin: 0 auto; }}
   header {{
     display: flex;
     align-items: center;
@@ -45,6 +69,7 @@ fn page_shell(title: &str, subtitle: &str, action_html: &str, body_html: &str, i
     margin-bottom: 24px;
   }}
   h1 {{ font-size: 24px; font-weight: 600; letter-spacing: -0.02em; }}
+  h2 {{ font-size: 16px; font-weight: 600; margin-bottom: 4px; }}
   .sub {{ font-size: 13px; color: {muted}; margin-top: 4px; }}
   .btn {{
     text-decoration: none;
@@ -55,16 +80,39 @@ fn page_shell(title: &str, subtitle: &str, action_html: &str, body_html: &str, i
     border-radius: 999px;
     font-size: 13px;
     cursor: pointer;
-    transition: border-color 0.16s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: border-color 0.16s ease, background 0.16s ease;
   }}
   .btn:hover {{ border-color: {accent}; }}
+  .btn-accent {{
+    background: {accent};
+    color: {bg};
+    border-color: {accent};
+    font-weight: 600;
+  }}
   .btn-danger:hover {{ border-color: #ef4444; color: #ef4444; }}
-  .nav {{ display: flex; gap: 8px; margin-bottom: 18px; flex-wrap: wrap; }}
+  .nav {{ display: flex; gap: 8px; margin-bottom: 22px; flex-wrap: wrap; }}
   .list {{
     background: {card};
     border: 1px solid {border};
     border-radius: 14px;
     overflow: hidden;
+  }}
+  .section {{
+    background: {card};
+    border: 1px solid {border};
+    border-radius: 14px;
+    padding: 20px;
+    margin-bottom: 18px;
+  }}
+  .section-head {{
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 14px;
   }}
   .item {{
     display: flex;
@@ -81,18 +129,101 @@ fn page_shell(title: &str, subtitle: &str, action_html: &str, body_html: &str, i
   .item-title {{ font-size: 14px; font-weight: 500; }}
   .item-url {{ font-size: 12px; color: {muted}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
   .empty {{ padding: 36px 20px; text-align: center; color: {muted}; font-size: 14px; }}
-  input.filter {{
+  input.filter, input.field {{
     width: 100%;
     padding: 10px 16px;
     border-radius: 999px;
     border: 1px solid {border};
-    background: {card};
+    background: {bg};
     color: {fg};
     font-size: 14px;
-    margin-bottom: 16px;
     outline: none;
   }}
-  input.filter:focus {{ border-color: {accent}; }}
+  input.filter {{ margin-bottom: 16px; background: {card}; }}
+  input.filter:focus, input.field:focus {{ border-color: {accent}; }}
+  .engine-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }}
+  .engine-card {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid {border};
+    background: {bg};
+    color: {fg};
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    transition: border-color 0.14s ease, transform 0.14s ease;
+  }}
+  .engine-card:hover {{ border-color: {accent}; transform: translateY(-1px); }}
+  .engine-card.active {{
+    border-color: {accent};
+    box-shadow: 0 0 0 1px {accent};
+  }}
+  .theme-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 10px;
+  }}
+  .theme-card {{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid {border};
+    background: {bg};
+    color: {fg};
+    text-decoration: none;
+    transition: border-color 0.14s ease, transform 0.14s ease;
+  }}
+  .theme-card:hover {{ border-color: {accent}; transform: translateY(-1px); }}
+  .theme-card.active {{
+    border-color: {accent};
+    box-shadow: 0 0 0 2px color-mix(in srgb, {accent} 35%, transparent);
+  }}
+  .swatches {{ display: flex; gap: 5px; align-items: center; }}
+  .dot {{
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1px solid rgba(128,128,128,0.35);
+  }}
+  .badge {{
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid {border};
+    background: {bg};
+    color: {muted};
+    white-space: nowrap;
+  }}
+  .badge.on {{
+    color: {success};
+    border-color: color-mix(in srgb, {success} 55%, transparent);
+  }}
+  .row {{ display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }}
+  .notice {{
+    margin-top: 12px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid {accent};
+    background: color-mix(in srgb, {accent} 10%, transparent);
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }}
+  .custom-form {{ display: flex; gap: 8px; align-items: center; }}
 </style>
 </head>
 <body>
@@ -109,15 +240,23 @@ fn page_shell(title: &str, subtitle: &str, action_html: &str, body_html: &str, i
       <a class="btn" href="rhombus://bookmarks">Bookmarks</a>
       <a class="btn" href="rhombus://history">History</a>
       <a class="btn" href="rhombus://cookies">Cookies</a>
+      <a class="btn" href="rhombus://settings">Settings</a>
     </div>
     {body_html}
   </div>
 </body>
-</html>"#
+</html>"#,
+        bg = c.bg,
+        fg = c.fg,
+        muted = c.muted,
+        card = c.card,
+        border = c.border,
+        accent = c.accent,
+        success = c.success,
     )
 }
 
-pub fn build_bookmarks_html(bookmarks: &[Bookmark], is_dark: bool) -> String {
+pub fn build_bookmarks_html(bookmarks: &[Bookmark], palette: &Palette) -> String {
     let items = if bookmarks.is_empty() {
         r#"<div class="empty">No bookmarks yet. Press <b>Ctrl+D</b> or click the star icon on any page to save it here.</div>"#.to_string()
     } else {
@@ -140,11 +279,11 @@ pub fn build_bookmarks_html(bookmarks: &[Bookmark], is_dark: bool) -> String {
         &format!("{} saved site(s)", bookmarks.len()),
         "",
         &body,
-        is_dark,
+        palette,
     )
 }
 
-pub fn build_history_html(history: &[HistoryEntry], is_dark: bool) -> String {
+pub fn build_history_html(history: &[HistoryEntry], palette: &Palette) -> String {
     let items = if history.is_empty() {
         r#"<div class="empty">Your browsing history is empty.</div>"#.to_string()
     } else {
@@ -163,7 +302,7 @@ pub fn build_history_html(history: &[HistoryEntry], is_dark: bool) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let (bg, fg, _muted, card, border, _accent) = theme_vars(is_dark);
+    let c = ThemeColors::from_palette(palette);
     let action_html = format!(
         r#"<div style="position:relative;display:inline-block;">
   <button class="btn btn-danger" onclick="const m=document.getElementById('clear-menu');m.style.display=m.style.display==='flex'?'none':'flex';">Clear History ▾</button>
@@ -174,7 +313,11 @@ pub fn build_history_html(history: &[HistoryEntry], is_dark: bool) -> String {
     <a class="item" href="rhombus://clear-history?range=30d" style="padding:10px 14px;font-size:13px;color:{fg};">Last 30 days</a>
     <a class="item" href="rhombus://clear-history?range=all" style="padding:10px 14px;font-size:13px;color:#ef4444;background:{bg};">All time</a>
   </div>
-</div>"#
+</div>"#,
+        card = c.card,
+        border = c.border,
+        fg = c.fg,
+        bg = c.bg,
     );
     let body = format!(
         r#"<input class="filter" type="search" placeholder="Filter history..." oninput="const q=this.value.toLowerCase();document.querySelectorAll('.list .item').forEach(el=>el.style.display=el.dataset.search.includes(q)?'flex':'none');" />
@@ -182,20 +325,189 @@ pub fn build_history_html(history: &[HistoryEntry], is_dark: bool) -> String {
     );
     page_shell(
         "History",
-        &format!("{} recent visit(s) • Fresh tab session on every launch", history.len()),
+        &format!(
+            "{} recent visit(s) • Fresh tab session on every launch",
+            history.len()
+        ),
         &action_html,
         &body,
-        is_dark,
+        palette,
     )
 }
 
-pub fn build_cookies_html(is_dark: bool) -> String {
+pub fn build_cookies_html(palette: &Palette) -> String {
     let body = r#"<div class="list"><div class="empty">Cookies persist across restarts in your local Rhombus profile so you stay signed in to sites like YouTube and GitHub. Click <b>Clear All Cookies</b> above to sign out everywhere and wipe stored cookies.</div></div>"#;
     page_shell(
         "Cookies & Site Data",
         "Managed natively via WebView2 Cookie Manager",
         r#"<a class="btn btn-danger" href="rhombus://clear-cookies">Clear All Cookies</a>"#,
         body,
-        is_dark,
+        palette,
+    )
+}
+
+pub fn build_settings_html(
+    settings: &Settings,
+    palette: &Palette,
+    warp_status: &WarpStatus,
+    launch_warp_enabled: bool,
+    warp_message: Option<&str>,
+) -> String {
+    // 1. Search engine cards
+    let engine_cards = SEARCH_ENGINES
+        .iter()
+        .map(|(_id, name, tpl)| {
+            let is_active = settings.search_engine_url == *tpl;
+            let cls = if is_active { "engine-card active" } else { "engine-card" };
+            let mark = if is_active { "●" } else { "" };
+            let encoded = url_encode_query(tpl);
+            format!(
+                r#"<a class="{cls}" href="rhombus://set-search?url={encoded}"><span>{name}</span><span>{mark}</span></a>"#,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let custom_val = escape_html(&settings.search_engine_url);
+
+    // 2. Theme preset swatch grid
+    let active_preset = ThemePreset::from_id(&settings.theme);
+    let theme_cards = ThemePreset::ALL
+        .iter()
+        .map(|preset| {
+            let p = Palette::for_preset(*preset);
+            let is_active = *preset == active_preset;
+            let cls = if is_active { "theme-card active" } else { "theme-card" };
+            let bg = p.tab_strip_bg.to_css_hex();
+            let card = p.toolbar_bg.to_css_hex();
+            let accent = p.accent.to_css_hex();
+            let shield = p.shield_active.to_css_hex();
+            format!(
+                r#"<a class="{cls}" href="rhombus://set-theme?name={id}">
+  <div class="swatches">
+    <span class="dot" style="background:{bg};"></span>
+    <span class="dot" style="background:{card};"></span>
+    <span class="dot" style="background:{accent};"></span>
+    <span class="dot" style="background:{shield};"></span>
+  </div>
+  <div>
+    <div style="font-size:13px;font-weight:600;">{name}</div>
+    <div class="sub" style="font-size:11px;margin-top:2px;">{desc}</div>
+  </div>
+</a>"#,
+                id = preset.id(),
+                name = preset.display_name(),
+                desc = preset.description(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 3. Cloudflare 1.1.1.1 / WARP browser-only section
+    let badge_cls = if settings.warp_enabled && warp_status.connected {
+        "badge on"
+    } else {
+        "badge"
+    };
+    let badge_text = if !warp_status.installed {
+        "WARP CLI not found"
+    } else if settings.warp_enabled && warp_status.connected {
+        "Connected (Browser Only)"
+    } else if settings.warp_enabled {
+        "Enabled (Needs Connect)"
+    } else {
+        "Off"
+    };
+
+    let warp_controls = if warp_status.installed {
+        let btn_label = if settings.warp_enabled {
+            "Turn Off WARP"
+        } else {
+            "Turn On WARP (Browser Only)"
+        };
+        let btn_cls = if settings.warp_enabled {
+            "btn btn-danger"
+        } else {
+            "btn btn-accent"
+        };
+        format!(
+            r#"<div class="row">
+  <a class="{btn_cls}" href="rhombus://toggle-warp">{btn_label}</a>
+  <span class="sub" style="margin-top:0;">CLI status: <b>{}</b> • Local SOCKS5: <code>127.0.0.1:{WARP_PROXY_PORT}</code> • DoH: <code>1.1.1.1</code></span>
+</div>"#,
+            escape_html(&warp_status.status_text),
+        )
+    } else {
+        r#"<div class="row">
+  <a class="btn btn-accent" href="https://1.1.1.1/">Download Cloudflare WARP</a>
+  <span class="sub" style="margin-top:0;">Install Cloudflare WARP to route Rhombus pages through 1.1.1.1 WARP proxy mode.</span>
+</div>"#
+            .to_string()
+    };
+
+    let restart_notice = if settings.warp_enabled != launch_warp_enabled {
+        r#"<div class="notice">
+  <span>Restart Rhombus so WebView2 applies the updated browser-only proxy &amp; 1.1.1.1 DoH routing.</span>
+  <a class="btn btn-accent" href="rhombus://restart">Restart Rhombus</a>
+</div>"#
+            .to_string()
+    } else {
+        String::new()
+    };
+
+    let msg_notice = warp_message
+        .map(|m| {
+            format!(
+                r#"<div class="notice"><span>{}</span></div>"#,
+                escape_html(m)
+            )
+        })
+        .unwrap_or_default();
+
+    let body = format!(
+        r#"<div class="section">
+  <div class="section-head">
+    <div>
+      <h2>Search Engine</h2>
+      <div class="sub">Used for omnibox searches and the New Tab search box.</div>
+    </div>
+  </div>
+  <div class="engine-grid">{engine_cards}</div>
+  <form class="custom-form" action="rhombus://set-search" method="get">
+    <input class="field" type="text" name="url" value="{custom_val}" placeholder="Custom search URL with {{query}}" />
+    <button class="btn" type="submit">Save</button>
+  </form>
+</div>
+
+<div class="section">
+  <div class="section-head">
+    <div>
+      <h2>Theme</h2>
+      <div class="sub">Applies immediately to the tab bar, toolbar, and built-in pages.</div>
+    </div>
+  </div>
+  <div class="theme-grid">{theme_cards}</div>
+</div>
+
+<div class="section">
+  <div class="section-head">
+    <div>
+      <h2>Cloudflare 1.1.1.1 WARP (Browser Only)</h2>
+      <div class="sub">Uses WARP's local SOCKS5 proxy mode and 1.1.1.1 DNS-over-HTTPS strictly inside Rhombus. Other apps and Windows network settings are never modified.</div>
+    </div>
+    <span class="{badge_cls}">{badge_text}</span>
+  </div>
+  {warp_controls}
+  {restart_notice}
+  {msg_notice}
+</div>"#,
+    );
+
+    page_shell(
+        "Settings",
+        "Customize search, appearance, and browser-only privacy",
+        "",
+        &body,
+        palette,
     )
 }

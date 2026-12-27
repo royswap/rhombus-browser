@@ -12,6 +12,89 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreset {
+    System,
+    Dark,
+    Light,
+    Nord,
+    Catppuccin,
+    Synthwave,
+    Forest,
+    Solarized,
+    Rose,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 9] = [
+        ThemePreset::System,
+        ThemePreset::Dark,
+        ThemePreset::Light,
+        ThemePreset::Nord,
+        ThemePreset::Catppuccin,
+        ThemePreset::Synthwave,
+        ThemePreset::Forest,
+        ThemePreset::Solarized,
+        ThemePreset::Rose,
+    ];
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            "nord" => Self::Nord,
+            "catppuccin" => Self::Catppuccin,
+            "synthwave" => Self::Synthwave,
+            "forest" => Self::Forest,
+            "solarized" => Self::Solarized,
+            "rose" => Self::Rose,
+            _ => Self::System,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Nord => "nord",
+            Self::Catppuccin => "catppuccin",
+            Self::Synthwave => "synthwave",
+            Self::Forest => "forest",
+            Self::Solarized => "solarized",
+            Self::Rose => "rose",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Dark => "Obsidian Dark",
+            Self::Light => "Crisp Light",
+            Self::Nord => "Nord Frost",
+            Self::Catppuccin => "Catppuccin Mocha",
+            Self::Synthwave => "Synthwave Neon",
+            Self::Forest => "Evergreen",
+            Self::Solarized => "Solarized Light",
+            Self::Rose => "Rosé Pine",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::System => "Follow Windows",
+            Self::Dark => "Classic slate dark",
+            Self::Light => "Clean bright white",
+            Self::Nord => "Arctic blue-gray",
+            Self::Catppuccin => "Cozy pastel dark",
+            Self::Synthwave => "Indigo & neon pink",
+            Self::Forest => "Deep pine emerald",
+            Self::Solarized => "Warm cream paper",
+            Self::Rose => "Muted plum & rose",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Rgba {
     pub r: f32,
@@ -42,6 +125,13 @@ impl Rgba {
         let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u32;
         let b = (self.b.clamp(0.0, 1.0) * 255.0).round() as u32;
         r | (g << 8) | (b << 16)
+    }
+
+    pub fn to_css_hex(self) -> String {
+        let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let b = (self.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{r:02X}{g:02X}{b:02X}")
     }
 
     pub fn lerp(self, other: Self, t: f32) -> Self {
@@ -82,6 +172,158 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn for_preset(preset: ThemePreset) -> Self {
+        match preset {
+            ThemePreset::System => Self::for_mode(detect_system_theme()),
+            ThemePreset::Dark => Self::for_mode(ThemeMode::Dark),
+            ThemePreset::Light => Self::for_mode(ThemeMode::Light),
+            ThemePreset::Nord => Self {
+                mode: ThemeMode::Dark,
+                tab_strip_bg: Rgba::hex(0x2E3440, 1.0),
+                toolbar_bg: Rgba::hex(0x3B4252, 1.0),
+                tab_active_bg: Rgba::hex(0x3B4252, 1.0),
+                tab_hover_bg: Rgba::hex(0x434C5E, 1.0),
+                tab_inactive_text: Rgba::hex(0xB8C2D4, 1.0),
+                tab_active_text: Rgba::hex(0xECEFF4, 1.0),
+                icon_color: Rgba::hex(0xD8DEE9, 1.0),
+                icon_disabled: Rgba::hex(0x616E88, 1.0),
+                icon_hover_bg: Rgba::hex(0x4C566A, 1.0),
+                omnibox_bg: Rgba::hex(0x2A303B, 1.0),
+                omnibox_focus_bg: Rgba::hex(0x242933, 1.0),
+                omnibox_border: Rgba::hex(0x4C566A, 1.0),
+                text_primary: Rgba::hex(0xECEFF4, 1.0),
+                text_muted: Rgba::hex(0x9BA6BA, 1.0),
+                separator: Rgba::hex(0x434C5E, 1.0),
+                accent: Rgba::hex(0x88C0D0, 1.0),
+                shield_active: Rgba::hex(0xA3BE8C, 1.0),
+                shield_paused: Rgba::hex(0x9BA6BA, 1.0),
+                shield_bg: Rgba::hex(0x434C5E, 1.0),
+                close_hover_bg: Rgba::hex(0xBF616A, 1.0),
+                close_hover_fg: Rgba::hex(0xFFFFFF, 1.0),
+            },
+            ThemePreset::Catppuccin => Self {
+                mode: ThemeMode::Dark,
+                tab_strip_bg: Rgba::hex(0x181825, 1.0),
+                toolbar_bg: Rgba::hex(0x1E1E2E, 1.0),
+                tab_active_bg: Rgba::hex(0x1E1E2E, 1.0),
+                tab_hover_bg: Rgba::hex(0x29293D, 1.0),
+                tab_inactive_text: Rgba::hex(0xA6ADC8, 1.0),
+                tab_active_text: Rgba::hex(0xCDD6F4, 1.0),
+                icon_color: Rgba::hex(0xBAC2DE, 1.0),
+                icon_disabled: Rgba::hex(0x585B70, 1.0),
+                icon_hover_bg: Rgba::hex(0x313244, 1.0),
+                omnibox_bg: Rgba::hex(0x14141F, 1.0),
+                omnibox_focus_bg: Rgba::hex(0x11111B, 1.0),
+                omnibox_border: Rgba::hex(0x45475A, 1.0),
+                text_primary: Rgba::hex(0xCDD6F4, 1.0),
+                text_muted: Rgba::hex(0x9399B2, 1.0),
+                separator: Rgba::hex(0x313244, 1.0),
+                accent: Rgba::hex(0xCBA6F7, 1.0),
+                shield_active: Rgba::hex(0xA6E3A1, 1.0),
+                shield_paused: Rgba::hex(0x9399B2, 1.0),
+                shield_bg: Rgba::hex(0x313244, 1.0),
+                close_hover_bg: Rgba::hex(0xF38BA8, 1.0),
+                close_hover_fg: Rgba::hex(0x11111B, 1.0),
+            },
+            ThemePreset::Synthwave => Self {
+                mode: ThemeMode::Dark,
+                tab_strip_bg: Rgba::hex(0x17122B, 1.0),
+                toolbar_bg: Rgba::hex(0x211A3D, 1.0),
+                tab_active_bg: Rgba::hex(0x211A3D, 1.0),
+                tab_hover_bg: Rgba::hex(0x2D2352, 1.0),
+                tab_inactive_text: Rgba::hex(0xB3A4D6, 1.0),
+                tab_active_text: Rgba::hex(0xF8F1FF, 1.0),
+                icon_color: Rgba::hex(0xE0D4FF, 1.0),
+                icon_disabled: Rgba::hex(0x5E5180, 1.0),
+                icon_hover_bg: Rgba::hex(0x382B66, 1.0),
+                omnibox_bg: Rgba::hex(0x140E26, 1.0),
+                omnibox_focus_bg: Rgba::hex(0x100A1F, 1.0),
+                omnibox_border: Rgba::hex(0x4E3A85, 1.0),
+                text_primary: Rgba::hex(0xF8F1FF, 1.0),
+                text_muted: Rgba::hex(0xA896D4, 1.0),
+                separator: Rgba::hex(0x3E2F6E, 1.0),
+                accent: Rgba::hex(0xFF4ECD, 1.0),
+                shield_active: Rgba::hex(0x36F9F6, 1.0),
+                shield_paused: Rgba::hex(0x9D8BC2, 1.0),
+                shield_bg: Rgba::hex(0x302459, 1.0),
+                close_hover_bg: Rgba::hex(0xFF2A6D, 1.0),
+                close_hover_fg: Rgba::hex(0xFFFFFF, 1.0),
+            },
+            ThemePreset::Forest => Self {
+                mode: ThemeMode::Dark,
+                tab_strip_bg: Rgba::hex(0x131F1A, 1.0),
+                toolbar_bg: Rgba::hex(0x1B2B24, 1.0),
+                tab_active_bg: Rgba::hex(0x1B2B24, 1.0),
+                tab_hover_bg: Rgba::hex(0x23382F, 1.0),
+                tab_inactive_text: Rgba::hex(0x9EB8AC, 1.0),
+                tab_active_text: Rgba::hex(0xE8F3EE, 1.0),
+                icon_color: Rgba::hex(0xCBE0D6, 1.0),
+                icon_disabled: Rgba::hex(0x4E695D, 1.0),
+                icon_hover_bg: Rgba::hex(0x2A4237, 1.0),
+                omnibox_bg: Rgba::hex(0x101A16, 1.0),
+                omnibox_focus_bg: Rgba::hex(0x0D1512, 1.0),
+                omnibox_border: Rgba::hex(0x334F43, 1.0),
+                text_primary: Rgba::hex(0xE8F3EE, 1.0),
+                text_muted: Rgba::hex(0x88A698, 1.0),
+                separator: Rgba::hex(0x2A4036, 1.0),
+                accent: Rgba::hex(0x34D399, 1.0),
+                shield_active: Rgba::hex(0x6EE7B7, 1.0),
+                shield_paused: Rgba::hex(0x88A698, 1.0),
+                shield_bg: Rgba::hex(0x263B32, 1.0),
+                close_hover_bg: Rgba::hex(0xE05252, 1.0),
+                close_hover_fg: Rgba::hex(0xFFFFFF, 1.0),
+            },
+            ThemePreset::Solarized => Self {
+                mode: ThemeMode::Light,
+                tab_strip_bg: Rgba::hex(0xEEE8D5, 1.0),
+                toolbar_bg: Rgba::hex(0xFDF6E3, 1.0),
+                tab_active_bg: Rgba::hex(0xFDF6E3, 1.0),
+                tab_hover_bg: Rgba::hex(0xE5DEC9, 1.0),
+                tab_inactive_text: Rgba::hex(0x657B83, 1.0),
+                tab_active_text: Rgba::hex(0x073642, 1.0),
+                icon_color: Rgba::hex(0x586E75, 1.0),
+                icon_disabled: Rgba::hex(0xB9B5A3, 1.0),
+                icon_hover_bg: Rgba::hex(0xE6DFC8, 1.0),
+                omnibox_bg: Rgba::hex(0xF3EDDA, 1.0),
+                omnibox_focus_bg: Rgba::hex(0xFFFDF5, 1.0),
+                omnibox_border: Rgba::hex(0xD5CEB8, 1.0),
+                text_primary: Rgba::hex(0x073642, 1.0),
+                text_muted: Rgba::hex(0x839496, 1.0),
+                separator: Rgba::hex(0xDCD5BE, 1.0),
+                accent: Rgba::hex(0x268BD2, 1.0),
+                shield_active: Rgba::hex(0x2AA198, 1.0),
+                shield_paused: Rgba::hex(0x93A1A1, 1.0),
+                shield_bg: Rgba::hex(0xEAE3CE, 1.0),
+                close_hover_bg: Rgba::hex(0xDC322F, 1.0),
+                close_hover_fg: Rgba::hex(0xFFFFFF, 1.0),
+            },
+            ThemePreset::Rose => Self {
+                mode: ThemeMode::Dark,
+                tab_strip_bg: Rgba::hex(0x191724, 1.0),
+                toolbar_bg: Rgba::hex(0x232033, 1.0),
+                tab_active_bg: Rgba::hex(0x232033, 1.0),
+                tab_hover_bg: Rgba::hex(0x2C2840, 1.0),
+                tab_inactive_text: Rgba::hex(0x908CAA, 1.0),
+                tab_active_text: Rgba::hex(0xE0DEF4, 1.0),
+                icon_color: Rgba::hex(0xC9C5E0, 1.0),
+                icon_disabled: Rgba::hex(0x555169, 1.0),
+                icon_hover_bg: Rgba::hex(0x36314D, 1.0),
+                omnibox_bg: Rgba::hex(0x15131F, 1.0),
+                omnibox_focus_bg: Rgba::hex(0x12101A, 1.0),
+                omnibox_border: Rgba::hex(0x403D52, 1.0),
+                text_primary: Rgba::hex(0xE0DEF4, 1.0),
+                text_muted: Rgba::hex(0x908CAA, 1.0),
+                separator: Rgba::hex(0x36324A, 1.0),
+                accent: Rgba::hex(0xEBBCBA, 1.0),
+                shield_active: Rgba::hex(0x9CCFD8, 1.0),
+                shield_paused: Rgba::hex(0x908CAA, 1.0),
+                shield_bg: Rgba::hex(0x2E2A42, 1.0),
+                close_hover_bg: Rgba::hex(0xEB6F92, 1.0),
+                close_hover_fg: Rgba::hex(0x191724, 1.0),
+            },
+        }
+    }
+
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self {

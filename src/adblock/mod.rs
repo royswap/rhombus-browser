@@ -179,12 +179,14 @@ impl ShieldEngine {
 }
 
 /// Returns the lightweight inline HTML start page (zero network, instant load).
-pub fn build_newtab_html(is_dark: bool) -> String {
-    let (bg, fg, muted, card, border, accent) = if is_dark {
-        ("#181A1F", "#ECEFF4", "#8D96AA", "#23262E", "#313644", "#5B9BFF")
-    } else {
-        ("#F3F6FA", "#181B22", "#5F6B80", "#FFFFFF", "#D8E0EC", "#2563EB")
-    };
+pub fn build_newtab_html(palette: &crate::theme::Palette) -> String {
+    let bg = palette.tab_strip_bg.to_css_hex();
+    let fg = palette.text_primary.to_css_hex();
+    let muted = palette.text_muted.to_css_hex();
+    let card = palette.toolbar_bg.to_css_hex();
+    let border = palette.omnibox_border.to_css_hex();
+    let accent = palette.accent.to_css_hex();
+    let shield = palette.shield_active.to_css_hex();
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -224,7 +226,7 @@ pub fn build_newtab_html(is_dark: bool) -> String {
   .logo {{
     width: 34px;
     height: 34px;
-    background: linear-gradient(135deg, {accent}, #3ED598);
+    background: linear-gradient(135deg, {accent}, {shield});
     transform: rotate(45deg);
     border-radius: 7px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
@@ -285,7 +287,7 @@ pub fn build_newtab_html(is_dark: bool) -> String {
       <div class="logo"></div>
       <h1>Rhombus</h1>
     </div>
-    <form action="https://duckduckgo.com/" method="get">
+    <form action="rhombus://search" method="get">
       <input type="search" name="q" placeholder="Search the web privately..." autofocus />
     </form>
     <div class="links">
@@ -298,7 +300,8 @@ pub fn build_newtab_html(is_dark: bool) -> String {
       <a href="rhombus://bookmarks" style="color:inherit;text-decoration:none;">Bookmarks</a> &bull;
       <a href="rhombus://history" style="color:inherit;text-decoration:none;">History</a> &bull;
       <a href="rhombus://cookies" style="color:inherit;text-decoration:none;">Cookies</a> &bull;
-      Ad Shield active &bull; Fresh Session
+      <a href="rhombus://settings" style="color:inherit;text-decoration:none;">Settings</a> &bull;
+      Ad Shield active
     </div>
   </div>
 </body>

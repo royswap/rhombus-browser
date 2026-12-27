@@ -24,9 +24,27 @@ pub struct HistoryEntry {
     pub visited_at: u64,
 }
 
+fn default_theme() -> String {
+    "system".to_string()
+}
+
+pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
+    ("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q={query}"),
+    ("google", "Google", "https://www.google.com/search?q={query}"),
+    ("bing", "Bing", "https://www.bing.com/search?q={query}"),
+    ("brave", "Brave Search", "https://search.brave.com/search?q={query}"),
+    ("startpage", "Startpage", "https://www.startpage.com/sp/search?query={query}"),
+    ("ecosia", "Ecosia", "https://www.ecosia.org/search?q={query}"),
+    ("kagi", "Kagi", "https://kagi.com/search?q={query}"),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub search_engine_url: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub warp_enabled: bool,
     pub adblock_enabled: bool,
     #[serde(default)]
     pub potato_mode: bool,
@@ -40,6 +58,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             search_engine_url: "https://duckduckgo.com/?q={query}".to_string(),
+            theme: default_theme(),
+            warp_enabled: false,
             adblock_enabled: true,
             potato_mode: false,
             // Aggressive RAM-saving defaults:
@@ -216,7 +236,7 @@ pub fn resolve_omnibox_input(raw: &str, search_template: &str) -> String {
     }
     if matches!(
         lower.as_str(),
-        "rhombus://history" | "rhombus://bookmarks" | "rhombus://cookies"
+        "rhombus://history" | "rhombus://bookmarks" | "rhombus://cookies" | "rhombus://settings"
     ) {
         return lower;
     }
@@ -248,7 +268,7 @@ pub fn resolve_omnibox_input(raw: &str, search_template: &str) -> String {
     }
 }
 
-fn url_encode_query(input: &str) -> String {
+pub fn url_encode_query(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for b in input.bytes() {
         match b {
@@ -265,6 +285,37 @@ fn url_encode_query(input: &str) -> String {
         }
     }
     out
+}
+
+/// Decodes a `application/x-www-form-urlencoded` query parameter value.
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Extracts the host/origin key from a URL for the per-site shield allowlist.

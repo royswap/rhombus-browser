@@ -28,6 +28,7 @@ pub enum HitTarget {
     HistoryButton,
     BookmarkButton,
     ShieldButton,
+    SettingsButton,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,7 @@ pub struct ChromeLayout {
     pub history_btn: D2D_RECT_F,
     pub bookmark_btn: D2D_RECT_F,
     pub shield_btn: D2D_RECT_F,
+    pub settings_btn: D2D_RECT_F,
 }
 
 impl ChromeLayout {
@@ -108,8 +110,14 @@ impl ChromeLayout {
         let fwd_btn = rect(back_btn.right + 4.0 * s, btn_y, back_btn.right + 4.0 * s + btn_s, btn_y + btn_s);
         let reload_btn = rect(fwd_btn.right + 4.0 * s, btn_y, fwd_btn.right + 4.0 * s + btn_s, btn_y + btn_s);
 
+        let settings_btn = rect(width_px - pad_x - btn_s, btn_y, width_px - pad_x, btn_y + btn_s);
         let shield_w = 68.0 * s;
-        let shield_btn = rect(width_px - pad_x - shield_w, btn_y, width_px - pad_x, btn_y + btn_s);
+        let shield_btn = rect(
+            settings_btn.left - 6.0 * s - shield_w,
+            btn_y,
+            settings_btn.left - 6.0 * s,
+            btn_y + btn_s,
+        );
         let bookmark_btn = rect(
             shield_btn.left - 6.0 * s - btn_s,
             btn_y,
@@ -164,6 +172,7 @@ impl ChromeLayout {
             history_btn,
             bookmark_btn,
             shield_btn,
+            settings_btn,
         }
     }
 
@@ -202,6 +211,9 @@ impl ChromeLayout {
         if hit(self.reload_btn, x, y) {
             return HitTarget::ReloadButton;
         }
+        if hit(self.settings_btn, x, y) {
+            return HitTarget::SettingsButton;
+        }
         if hit(self.shield_btn, x, y) {
             return HitTarget::ShieldButton;
         }
@@ -235,6 +247,7 @@ pub struct ChromeDrawState<'a> {
     pub active_blocked_count: u64,
     pub active_is_bookmarked: bool,
     pub potato_mode: bool,
+    pub warp_active: bool,
 }
 
 pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &ChromeDrawState<'_>) {
@@ -503,6 +516,31 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
         layout.shield_btn,
         shield_color,
     );
+
+    // Settings gear button
+    if state.hover == HitTarget::SettingsButton {
+        GpuRenderer::fill_rounded_rect(target, brush, layout.settings_btn, 15.0 * s, p.icon_hover_bg);
+    }
+    GpuRenderer::draw_text(
+        target,
+        brush,
+        &renderer.font_icon,
+        "\u{E713}",
+        layout.settings_btn,
+        p.icon_color,
+    );
+    if state.warp_active {
+        let dot_r = 3.2 * s;
+        let cx = layout.settings_btn.right - 5.0 * s;
+        let cy = layout.settings_btn.top + 5.0 * s;
+        GpuRenderer::fill_rounded_rect(
+            target,
+            brush,
+            rect(cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r),
+            dot_r,
+            p.shield_active,
+        );
+    }
 
     // Bottom hairline separator
     GpuRenderer::draw_line(

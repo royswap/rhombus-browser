@@ -7,6 +7,7 @@ mod pages;
 mod storage;
 mod theme;
 mod ui;
+mod warp;
 
 use crate::adblock::ShieldEngine;
 use crate::animation::SmoothValue;
@@ -17,12 +18,14 @@ use crate::browser::{
     attach_tab_handlers, clear_all_cookies, create_tab_controller, init_environment, load_html,
     navigate_webview, update_controller_bounds,
 };
-use crate::pages::{build_bookmarks_html, build_cookies_html, build_history_html};
-use crate::storage::{
-    AppStorage, Bookmark, HistoryEntry, Settings, clear_history_range, extract_host, push_history,
-    resolve_omnibox_input, toggle_bookmark, unix_now_secs,
+use crate::pages::{
+    build_bookmarks_html, build_cookies_html, build_history_html, build_settings_html,
 };
-use crate::theme::{Palette, ThemeMode, detect_system_theme};
+use crate::storage::{
+    AppStorage, Bookmark, HistoryEntry, Settings, clear_history_range, extract_host,
+    percent_decode, push_history, resolve_omnibox_input, toggle_bookmark, unix_now_secs,
+};
+use crate::theme::{Palette, ThemeMode, ThemePreset};
 use crate::ui::renderer::GpuRenderer;
 use crate::ui::{ChromeDrawState, ChromeLayout, HitTarget, render_chrome};
 use std::cell::RefCell;
@@ -77,6 +80,8 @@ struct RhombusApp {
     edit_brush: HBRUSH,
     edit_font: HFONT,
     dpi_scale: f32,
+    theme_preset: ThemePreset,
+    launch_warp_enabled: bool,
     palette: Palette,
     renderer: GpuRenderer,
     layout: ChromeLayout,
@@ -121,8 +126,9 @@ impl RhombusApp {
             storage.engine_cache_path(),
         );
 
-        let theme_mode = detect_system_theme();
-        let palette = Palette::for_mode(theme_mode);
+        let theme_preset = ThemePreset::from_id(&settings.theme);
+        let launch_warp_enabled = settings.warp_enabled;
+        let palette = Palette::for_preset(theme_preset);
         let edit_brush = unsafe { CreateSolidBrush(COLORREF(palette.omnibox_bg.to_colorref())) };
         let edit_font = create_edit_font(dpi_scale);
         let renderer = GpuRenderer::new(dpi_scale).expect("Direct2D initialization failed");
@@ -137,6 +143,8 @@ impl RhombusApp {
             edit_brush,
             edit_font,
             dpi_scale,
+            theme_preset,
+            launch_warp_enabled,
             palette,
             renderer,
             layout: ChromeLayout::compute(1200.0, dpi_scale, 1),
@@ -167,11 +175,21 @@ impl RhombusApp {
         app.active_index = 0;
 
         let potato_mode = app.settings.potato_mode;
+        let warp_enabled = app.settings.warp_enabled;
         app.apply_dwm_attributes();
         app.apply_edit_font();
         app.relayout();
         app.sync_omnibox_text();
-        init_environment(hwnd, &app.storage.webview_data_dir, potato_mode, Rc::clone(&app.pending));
+        if warp_enabled {
+            let _ = crate::warp::enable_browser_only();
+        }
+        init_environment(
+            hwnd,
+            &app.storage.webview_data_dir,
+            potato_mode,
+            warp_enabled,
+            Rc::clone(&app.pending),
+        );
         app
     }
 
@@ -215,12 +233,31 @@ impl RhombusApp {
         }
     }
 
+    fn apply_theme_preset(&mut self, preset: ThemePreset) {
+        self.theme_preset = preset;
+        self.settings.theme = preset.id().to_string();
+        self.palette = Palette::for_preset(preset);
+        unsafe {
+            let _ = DeleteObject(self.edit_brush.into());
+        }
+        self.edit_brush = unsafe { CreateSolidBrush(COLORREF(self.palette.omnibox_bg.to_colorref())) };
+        self.apply_dwm_attributes();
+        unsafe {
+            let _ = InvalidateRect(Some(self.omnibox), None, true);
+        }
+        self.storage.save_settings(&self.settings);
+        self.request_paint();
+    }
+
     fn refresh_theme(&mut self) {
-        let new_mode = detect_system_theme();
-        if new_mode == self.palette.mode {
+        if self.theme_preset != ThemePreset::System {
             return;
         }
-        self.palette = Palette::for_mode(new_mode);
+        let next = Palette::for_preset(ThemePreset::System);
+        if next.mode == self.palette.mode {
+            return;
+        }
+        self.palette = next;
         unsafe {
             let _ = DeleteObject(self.edit_brush.into());
         }
@@ -397,6 +434,7 @@ impl RhombusApp {
             active_blocked_count: active_blocked,
             active_is_bookmarked,
             potato_mode: self.settings.potato_mode,
+            warp_active: self.launch_warp_enabled,
         };
         render_chrome(&mut self.renderer, &self.layout, &state);
     }
@@ -478,13 +516,13 @@ impl RhombusApp {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
                 let is_active = idx == self.active_index;
                 let url = self.tabs[idx].url.clone();
-                let is_dark = self.is_dark();
+                let palette = self.palette;
                 self.tabs[idx].controller = Some(ctrl);
                 self.tabs[idx].webview = Some(wv);
                 self.tabs[idx].memory_state = TabMemoryState::Active;
                 self.tabs[idx].last_active = Instant::now();
                 if let Some(w) = &self.tabs[idx].webview {
-                    navigate_webview(w, &url, is_dark);
+                    navigate_webview(w, &url, &palette);
                 }
                 if is_active {
                     let content = self.content_rect();
@@ -582,8 +620,96 @@ impl RhombusApp {
         }
     }
 
+    fn render_settings_page(&mut self, index: usize, warp_message: Option<&str>) {
+        let warp_status = crate::warp::query_status();
+        let html = build_settings_html(
+            &self.settings,
+            &self.palette,
+            &warp_status,
+            self.launch_warp_enabled,
+            warp_message,
+        );
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.url = "rhombus://settings".into();
+            tab.title = "Settings".into();
+            tab.blocked_count = 0;
+            if let Some(wv) = &tab.webview {
+                load_html(wv, &html);
+            }
+        }
+        if index == self.active_index {
+            self.sync_omnibox_text();
+        }
+        self.request_paint();
+    }
+
     fn navigate_tab_to(&mut self, index: usize, target: &str) {
-        let is_dark = self.is_dark();
+        let palette = self.palette;
+        if let Some(rest) = target.strip_prefix("rhombus://search?q=") {
+            let query = percent_decode(rest);
+            let resolved = resolve_omnibox_input(&query, &self.settings.search_engine_url);
+            self.navigate_tab_to(index, &resolved);
+            return;
+        }
+        if let Some(rest) = target.strip_prefix("rhombus://set-theme?name=") {
+            let preset = ThemePreset::from_id(&percent_decode(rest));
+            self.apply_theme_preset(preset);
+            self.render_settings_page(index, None);
+            return;
+        }
+        if let Some(rest) = target.strip_prefix("rhombus://set-search?url=") {
+            let raw = percent_decode(rest);
+            let clean = raw.trim();
+            if clean.starts_with("http://") || clean.starts_with("https://") {
+                let tpl = if clean.contains("{query}") {
+                    clean.to_string()
+                } else if clean.contains('?') {
+                    format!("{clean}&q={{query}}")
+                } else {
+                    format!("{clean}?q={{query}}")
+                };
+                self.settings.search_engine_url = tpl;
+                self.storage.save_settings(&self.settings);
+            }
+            self.render_settings_page(index, None);
+            return;
+        }
+        if target == "rhombus://toggle-warp" {
+            if !self.settings.warp_enabled {
+                match crate::warp::enable_browser_only() {
+                    Ok(()) => {
+                        self.settings.warp_enabled = true;
+                        self.storage.save_settings(&self.settings);
+                        self.render_settings_page(
+                            index,
+                            Some("Cloudflare WARP connected in browser-only local proxy mode."),
+                        );
+                    }
+                    Err(err) => {
+                        self.render_settings_page(
+                            index,
+                            Some(&format!("Could not enable WARP: {err}")),
+                        );
+                    }
+                }
+            } else {
+                let _ = crate::warp::disable();
+                self.settings.warp_enabled = false;
+                self.storage.save_settings(&self.settings);
+                self.render_settings_page(index, Some("Cloudflare WARP disconnected."));
+            }
+            return;
+        }
+        if target == "rhombus://restart" {
+            self.save_on_close();
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
         if let Some(rest) = target.strip_prefix("rhombus://clear-history") {
             let range = rest
                 .strip_prefix("?range=")
@@ -601,8 +727,12 @@ impl RhombusApp {
                 self.navigate_tab_to(index, "rhombus://cookies");
                 return;
             }
+            "rhombus://settings" => {
+                self.render_settings_page(index, None);
+                return;
+            }
             "rhombus://bookmarks" => {
-                let html = build_bookmarks_html(&self.bookmarks, is_dark);
+                let html = build_bookmarks_html(&self.bookmarks, &palette);
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.url = "rhombus://bookmarks".into();
                     tab.title = "Bookmarks".into();
@@ -613,7 +743,7 @@ impl RhombusApp {
                 }
             }
             "rhombus://history" => {
-                let html = build_history_html(&self.history, is_dark);
+                let html = build_history_html(&self.history, &palette);
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.url = "rhombus://history".into();
                     tab.title = "History".into();
@@ -624,7 +754,7 @@ impl RhombusApp {
                 }
             }
             "rhombus://cookies" => {
-                let html = build_cookies_html(is_dark);
+                let html = build_cookies_html(&palette);
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.url = "rhombus://cookies".into();
                     tab.title = "Cookies".into();
@@ -639,7 +769,7 @@ impl RhombusApp {
                     tab.url = target.to_string();
                     tab.blocked_count = 0;
                     if let Some(wv) = &tab.webview {
-                        navigate_webview(wv, target, is_dark);
+                        navigate_webview(wv, target, &palette);
                     } else {
                         self.ensure_active_tab_controller();
                     }
@@ -670,6 +800,7 @@ impl RhombusApp {
                 | HitTarget::HistoryButton
                 | HitTarget::BookmarkButton
                 | HitTarget::ShieldButton
+                | HitTarget::SettingsButton
                 | HitTarget::NewTabButton
                 | HitTarget::TabClose(_)
                 | HitTarget::MinButton
@@ -730,6 +861,10 @@ impl RhombusApp {
                     "Ad Shield active — click to pause site"
                 },
                 Some((self.layout.shield_btn.left - 140.0, self.layout.shield_btn.bottom + 6.0)),
+            ),
+            HitTarget::SettingsButton => (
+                "Settings (Ctrl+,)",
+                Some((self.layout.settings_btn.left - 86.0, self.layout.settings_btn.bottom + 6.0)),
             ),
             HitTarget::NewTabButton => ("New tab (Ctrl+T)", Some((self.layout.new_tab_btn.left, self.layout.new_tab_btn.bottom + 6.0))),
             HitTarget::TabClose(i) => (
@@ -1044,6 +1179,7 @@ impl RhombusApp {
             HitTarget::HistoryButton => self.navigate_tab_to(self.active_index, "rhombus://history"),
             HitTarget::BookmarkButton => self.toggle_active_bookmark(),
             HitTarget::ShieldButton => self.toggle_shield_for_active_tab(),
+            HitTarget::SettingsButton => self.navigate_tab_to(self.active_index, "rhombus://settings"),
             HitTarget::CaptionDrag => unsafe {
                 let _ = ReleaseCapture();
                 let _ = SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
@@ -1085,6 +1221,11 @@ impl RhombusApp {
                 0x48 => {
                     // Ctrl+H: open history
                     self.navigate_tab_to(self.active_index, "rhombus://history");
+                    return true;
+                }
+                0xBC => {
+                    // Ctrl+,: open settings
+                    self.navigate_tab_to(self.active_index, "rhombus://settings");
                     return true;
                 }
                 0x42 if shift => {
