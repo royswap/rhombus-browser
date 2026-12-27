@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
     EndPaint, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, PS_SOLID, ReleaseDC,
-    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
     DT_CENTER, DT_SINGLELINE, DT_VCENTER,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -413,7 +413,8 @@ impl RhombusApp {
         let (ex, ey, ew, eh) = self.layout.omnibox_edit_rect;
         if !self.is_fullscreen {
             unsafe {
-                let _ = MoveWindow(self.omnibox, ex, ey, ew, eh, true);
+                let _ = MoveWindow(self.omnibox, ex, ey, ew, eh, false);
+                let _ = InvalidateRect(Some(self.omnibox), None, true);
             }
         }
 
@@ -1184,6 +1185,12 @@ impl RhombusApp {
         };
         self.tabs.push(Tab::new(id, url, title));
         self.select_tab(self.tabs.len() - 1);
+        // Never leave focus stranded in the URL bar when opening a new tab.
+        self.omnibox_focus.set_target(0.0);
+        self.start_animation();
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
     }
 
     fn open_or_focus_tab(&mut self, url: &str) {
@@ -1241,12 +1248,10 @@ impl RhombusApp {
         self.sync_omnibox_text();
         self.relayout();
         if needs_controller {
-            // Paint the theme background synchronously so hiding the previous
-            // WebView2 never flashes an uninitialized black frame.
+            // Invalidate the full window so the next WM_PAINT fills the content
+            // area with the active theme background AFTER releasing the APP borrow
+            // (calling UpdateWindow synchronously here breaks WM_CTLCOLOREDIT).
             self.request_full_paint();
-            unsafe {
-                let _ = UpdateWindow(self.hwnd);
-            }
         }
         self.start_animation();
     }

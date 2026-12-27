@@ -524,7 +524,7 @@ pub fn build_newtab_html(palette: &crate::theme::Palette) -> String {
       <h1>Rhombus</h1>
     </div>
     <form action="rhombus://search" method="get">
-      <input type="search" name="q" placeholder="Search the web privately..." autofocus />
+      <input type="search" name="q" placeholder="Search the web privately..." />
     </form>
     <div class="links">
       <a href="https://github.com">GitHub</a>
