@@ -40,6 +40,7 @@ pub struct Tab {
     // Smooth GPU animation states
     pub hover_anim: SmoothValue,
     pub close_hover_anim: SmoothValue,
+    pub x_offset: SmoothValue,
     pub width_spring: Spring,
 }
 
@@ -60,6 +61,7 @@ impl Tab {
             webview: None,
             hover_anim: SmoothValue::new(0.0, 16.0),
             close_hover_anim: SmoothValue::new(0.0, 18.0),
+            x_offset: SmoothValue::new(0.0, 22.0),
             width_spring: Spring::new(24.0, 320.0, 34.0),
         }
     }

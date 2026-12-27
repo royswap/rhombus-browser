@@ -25,6 +25,7 @@ pub enum HitTarget {
     ReloadButton,
     Omnibox,
     PotatoButton,
+    IncognitoButton,
     DownloadsButton,
     HistoryButton,
     BookmarkButton,
@@ -51,6 +52,7 @@ pub struct ChromeLayout {
     pub omnibox_rect: D2D_RECT_F,
     pub omnibox_edit_rect: (i32, i32, i32, i32),
     pub potato_btn: D2D_RECT_F,
+    pub incognito_btn: D2D_RECT_F,
     pub downloads_btn: D2D_RECT_F,
     pub history_btn: D2D_RECT_F,
     pub bookmark_btn: D2D_RECT_F,
@@ -138,10 +140,16 @@ impl ChromeLayout {
             history_btn.left - 4.0 * s,
             btn_y + btn_s,
         );
-        let potato_btn = rect(
+        let incognito_btn = rect(
             downloads_btn.left - 4.0 * s - btn_s,
             btn_y,
             downloads_btn.left - 4.0 * s,
+            btn_y + btn_s,
+        );
+        let potato_btn = rect(
+            incognito_btn.left - 4.0 * s - btn_s,
+            btn_y,
+            incognito_btn.left - 4.0 * s,
             btn_y + btn_s,
         );
 
@@ -177,6 +185,7 @@ impl ChromeLayout {
             omnibox_rect,
             omnibox_edit_rect,
             potato_btn,
+            incognito_btn,
             downloads_btn,
             history_btn,
             bookmark_btn,
@@ -235,6 +244,9 @@ impl ChromeLayout {
         if hit(self.downloads_btn, x, y) {
             return HitTarget::DownloadsButton;
         }
+        if hit(self.incognito_btn, x, y) {
+            return HitTarget::IncognitoButton;
+        }
         if hit(self.potato_btn, x, y) {
             return HitTarget::PotatoButton;
         }
@@ -262,6 +274,9 @@ pub struct ChromeDrawState<'a> {
     pub potato_mode: bool,
     pub warp_active: bool,
     pub update_available: bool,
+    pub incognito: bool,
+    pub dragging_tab: Option<usize>,
+    pub drag_offset_x: f32,
 }
 
 pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &ChromeDrawState<'_>) {
@@ -297,21 +312,36 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
         p.toolbar_bg,
     );
 
-    // Subtle Rhombus brand emblem in top-left of tab strip
+    // Subtle Rhombus brand emblem in top-left of tab strip (violet in Incognito mode)
+    let emblem_color = if state.incognito {
+        crate::theme::Rgba::hex(0xA855F7, 1.0)
+    } else {
+        p.accent
+    };
     GpuRenderer::draw_rhombus_mark(
         target,
         brush,
         18.0 * s,
         layout.tab_strip_h * 0.5 + 1.0 * s,
         6.5 * s,
-        p.accent,
+        emblem_color,
     );
 
-    // Tabs
-    for (i, tab) in state.tabs.iter().enumerate() {
-        let Some(&tr) = layout.tab_rects.get(i) else {
-            continue;
+    // Tabs — draw non-dragged tabs first, then the dragged tab on top so it
+    // slides smoothly across neighbors.
+    let draw_tab = |i: usize,
+                    tab: &Tab,
+                    target: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+                    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush| {
+        let Some(&base_tr) = layout.tab_rects.get(i) else {
+            return;
         };
+        let ox = if state.dragging_tab == Some(i) {
+            state.drag_offset_x
+        } else {
+            tab.x_offset.value
+        };
+        let tr = rect(base_tr.left + ox, base_tr.top, base_tr.right + ox, base_tr.bottom);
         let is_active = i == state.active_index;
         let bg = if is_active {
             p.tab_active_bg
@@ -319,7 +349,7 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
             p.tab_strip_bg.lerp(p.tab_hover_bg, tab.hover_anim.value)
         };
 
-        if is_active || tab.hover_anim.value > 0.01 {
+        if is_active || tab.hover_anim.value > 0.01 || state.dragging_tab == Some(i) {
             GpuRenderer::fill_rounded_rect(target, brush, tr, 8.0 * s, bg);
             if is_active {
                 // Square off bottom corners so active tab blends seamlessly into toolbar
@@ -341,7 +371,8 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
             tr.left + 12.0 * s
         };
 
-        let cr = layout.tab_close_rects[i];
+        let base_cr = layout.tab_close_rects[i];
+        let cr = rect(base_cr.left + ox, base_cr.top, base_cr.right + ox, base_cr.bottom);
         let text_rect = rect(text_left, tr.top, cr.left - 4.0 * s, tr.bottom);
         let text_color = if is_active {
             p.tab_active_text
@@ -361,6 +392,16 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
             GpuRenderer::fill_rounded_rect(target, brush, cr, 4.0 * s, cbg);
         }
         GpuRenderer::draw_text(target, brush, &renderer.font_badge, "×", cr, text_color);
+    };
+    for (i, tab) in state.tabs.iter().enumerate() {
+        if state.dragging_tab != Some(i) {
+            draw_tab(i, tab, target, brush);
+        }
+    }
+    if let Some(di) = state.dragging_tab {
+        if let Some(tab) = state.tabs.get(di) {
+            draw_tab(di, tab, target, brush);
+        }
     }
 
     // New Tab (+) button
@@ -477,6 +518,36 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
         "🥔",
         layout.potato_btn,
         p.icon_color,
+    );
+
+    // Incognito button (lock/privacy glyph)
+    let inc_color = crate::theme::Rgba::hex(0xA855F7, 1.0);
+    if state.incognito {
+        GpuRenderer::fill_rounded_rect(
+            target,
+            brush,
+            layout.incognito_btn,
+            15.0 * s,
+            crate::theme::Rgba::hex(0xA855F7, 0.22),
+        );
+        GpuRenderer::stroke_rounded_rect(
+            target,
+            brush,
+            layout.incognito_btn,
+            15.0 * s,
+            crate::theme::Rgba::hex(0xA855F7, 0.72),
+            1.2 * s,
+        );
+    } else if state.hover == HitTarget::IncognitoButton {
+        GpuRenderer::fill_rounded_rect(target, brush, layout.incognito_btn, 15.0 * s, p.icon_hover_bg);
+    }
+    GpuRenderer::draw_text(
+        target,
+        brush,
+        &renderer.font_icon,
+        "\u{E72E}",
+        layout.incognito_btn,
+        if state.incognito { inc_color } else { p.icon_color },
     );
 
     // Downloads button (down-arrow tray glyph)

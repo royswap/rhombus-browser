@@ -57,8 +57,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent,
-    VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TRACKMOUSEEVENT, TME_LEAVE,
+    TrackMouseEvent, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Controls::EM_SETSEL;
@@ -90,6 +90,8 @@ struct RhombusApp {
     renderer: GpuRenderer,
     layout: ChromeLayout,
     storage: AppStorage,
+    incognito: bool,
+    incognito_dir: Option<std::path::PathBuf>,
     settings: Settings,
     bookmarks: Vec<Bookmark>,
     history: Vec<HistoryEntry>,
@@ -104,6 +106,10 @@ struct RhombusApp {
     active_index: usize,
     hover: HitTarget,
     tracking_mouse: bool,
+    dragging_tab: Option<usize>,
+    drag_start_x: f32,
+    drag_offset_x: f32,
+    drag_active: bool,
     is_fullscreen: bool,
     fs_saved_rect: RECT,
     fs_was_maximized: bool,
@@ -118,12 +124,31 @@ struct RhombusApp {
 }
 
 impl RhombusApp {
-    fn new(hwnd: HWND, omnibox: HWND, dpi_scale: f32) -> Self {
+    fn new(hwnd: HWND, omnibox: HWND, dpi_scale: f32, incognito: bool) -> Self {
         let storage = AppStorage::new();
         let settings = storage.load_settings();
         let bookmarks = storage.load_bookmarks();
-        let history = storage.load_history();
-        let downloads = storage.load_downloads();
+        let history = if incognito {
+            Vec::new()
+        } else {
+            storage.load_history()
+        };
+        let downloads = if incognito {
+            Vec::new()
+        } else {
+            storage.load_downloads()
+        };
+        let incognito_dir = if incognito {
+            let dir = std::env::temp_dir().join(format!(
+                "rhombus_incognito_{}_{}",
+                std::process::id(),
+                unix_now_secs()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            Some(dir)
+        } else {
+            None
+        };
         let shield = Arc::new(RwLock::new(ShieldEngine::load_or_init(
             &storage.engine_cache_path(),
             settings.adblock_enabled,
@@ -162,6 +187,8 @@ impl RhombusApp {
             renderer,
             layout: ChromeLayout::compute(1200.0, dpi_scale, 1),
             storage,
+            incognito,
+            incognito_dir,
             settings,
             bookmarks,
             history,
@@ -176,6 +203,10 @@ impl RhombusApp {
             active_index: 0,
             hover: HitTarget::None,
             tracking_mouse: false,
+            dragging_tab: None,
+            drag_start_x: 0.0,
+            drag_offset_x: 0.0,
+            drag_active: false,
             is_fullscreen: false,
             fs_saved_rect: RECT::default(),
             fs_was_maximized: false,
@@ -208,9 +239,13 @@ impl RhombusApp {
         } else {
             None
         };
+        let wv_dir = app
+            .incognito_dir
+            .as_deref()
+            .unwrap_or(&app.storage.webview_data_dir);
         init_environment(
             hwnd,
-            &app.storage.webview_data_dir,
+            wv_dir,
             potato_mode,
             warp_shim_port,
             Rc::clone(&app.pending),
@@ -473,6 +508,8 @@ impl RhombusApp {
                 let hovered = matches!(self.hover, HitTarget::Tab(idx) | HitTarget::TabClose(idx) if idx == i);
                 tab.hover_anim.value = if hovered { 1.0 } else { 0.0 };
                 tab.close_hover_anim.value = if hovered || i == self.active_index { 0.35 } else { 0.0 };
+                tab.x_offset.value = 0.0;
+                tab.x_offset.target = 0.0;
             }
             if self.anim_running {
                 self.anim_running = false;
@@ -511,6 +548,7 @@ impl RhombusApp {
             tab.close_hover_anim.set_target(if close_hovered { 1.0 } else if tab_hovered || i == self.active_index { 0.35 } else { 0.0 });
             animating |= tab.hover_anim.step(dt);
             animating |= tab.close_hover_anim.step(dt);
+            animating |= tab.x_offset.step(dt);
         }
 
         if !animating && self.anim_running {
@@ -565,6 +603,9 @@ impl RhombusApp {
                 .lock()
                 .map(|u| u.has_update())
                 .unwrap_or(false),
+            incognito: self.incognito,
+            dragging_tab: if self.drag_active { self.dragging_tab } else { None },
+            drag_offset_x: self.drag_offset_x,
         };
         render_chrome(&mut self.renderer, &self.layout, &state);
     }
@@ -666,7 +707,7 @@ impl RhombusApp {
                 if url.starts_with("rhombus://") && url != "rhombus://newtab" {
                     self.navigate_tab_to(idx, &url);
                 } else if let Some(w) = &self.tabs[idx].webview {
-                    navigate_webview(w, &url, &palette);
+                    navigate_webview(w, &url, &palette, self.incognito);
                 }
                 if is_active {
                     let content = self.content_rect();
@@ -689,14 +730,14 @@ impl RhombusApp {
             if let Some(title) = sink.title.borrow_mut().take() {
                 self.tabs[i].title = title;
                 let url_now = self.tabs[i].url.clone();
-                if url_now.starts_with("http://") || url_now.starts_with("https://") {
+                if !self.incognito && (url_now.starts_with("http://") || url_now.starts_with("https://")) {
                     push_history(&mut self.history, &url_now, &self.tabs[i].title);
                     self.storage.save_history(&self.history);
                 }
             }
             if let Some(url) = sink.url.borrow_mut().take() {
                 self.tabs[i].url = url.clone();
-                if url.starts_with("http://") || url.starts_with("https://") {
+                if !self.incognito && (url.starts_with("http://") || url.starts_with("https://")) {
                     push_history(&mut self.history, &url, &self.tabs[i].title);
                     self.storage.save_history(&self.history);
                 }
@@ -779,7 +820,7 @@ impl RhombusApp {
                 should_save = true;
             }
         }
-        if should_save {
+        if should_save && !self.incognito {
             self.storage.save_downloads(&self.downloads);
         }
         let active = self.active_index;
@@ -1022,6 +1063,10 @@ impl RhombusApp {
             return;
         }
         match target {
+            "rhombus://incognito" => {
+                spawn_incognito_window();
+                return;
+            }
             "rhombus://downloads" => {
                 self.render_downloads_page(index);
                 return;
@@ -1075,7 +1120,7 @@ impl RhombusApp {
                     tab.url = target.to_string();
                     tab.blocked_count = 0;
                     if let Some(wv) = &tab.webview {
-                        navigate_webview(wv, target, &palette);
+                        navigate_webview(wv, target, &palette, self.incognito);
                     } else {
                         self.ensure_active_tab_controller();
                     }
@@ -1103,6 +1148,7 @@ impl RhombusApp {
                 | HitTarget::ForwardButton
                 | HitTarget::ReloadButton
                 | HitTarget::PotatoButton
+                | HitTarget::IncognitoButton
                 | HitTarget::DownloadsButton
                 | HitTarget::HistoryButton
                 | HitTarget::BookmarkButton
@@ -1159,6 +1205,7 @@ impl RhombusApp {
                 },
                 Some((self.layout.potato_btn.left - 80.0, self.layout.potato_btn.bottom + 6.0)),
             ),
+            HitTarget::IncognitoButton => ("New Incognito window (Ctrl+Shift+N)", Some((self.layout.incognito_btn.left - 80.0, self.layout.incognito_btn.bottom + 6.0))),
             HitTarget::DownloadsButton => ("Downloads (Ctrl+J)", Some((self.layout.downloads_btn.left - 34.0, self.layout.downloads_btn.bottom + 6.0))),
             HitTarget::HistoryButton => ("History (Ctrl+H)", Some((self.layout.history_btn.left - 24.0, self.layout.history_btn.bottom + 6.0))),
             HitTarget::BookmarkButton => (
@@ -1460,11 +1507,13 @@ impl RhombusApp {
     }
 
     fn save_on_close(&self) {
-        // Fresh session on every launch — only persist settings, bookmarks, and history.
+        // Fresh session on every launch — only persist settings, bookmarks, and (non-incognito) history/downloads.
         self.storage.save_settings(&self.settings);
         self.storage.save_bookmarks(&self.bookmarks);
-        self.storage.save_history(&self.history);
-        self.storage.save_downloads(&self.downloads);
+        if !self.incognito {
+            self.storage.save_history(&self.history);
+            self.storage.save_downloads(&self.downloads);
+        }
     }
 
     fn handle_click(&mut self, target: HitTarget) {
@@ -1538,6 +1587,7 @@ impl RhombusApp {
                 let _ = SetFocus(Some(self.omnibox));
             },
             HitTarget::PotatoButton => self.toggle_potato_mode(),
+            HitTarget::IncognitoButton => spawn_incognito_window(),
             HitTarget::DownloadsButton => self.open_or_focus_tab("rhombus://downloads"),
             HitTarget::HistoryButton => self.open_or_focus_tab("rhombus://history"),
             HitTarget::BookmarkButton => self.toggle_active_bookmark(),
@@ -1558,6 +1608,11 @@ impl RhombusApp {
 
         if ctrl && !alt {
             match vk {
+                0x4E if shift => {
+                    // Ctrl+Shift+N: open new Incognito window
+                    spawn_incognito_window();
+                    return true;
+                }
                 0x54 => {
                     // Ctrl+T
                     self.new_tab("rhombus://newtab".into());
@@ -1970,6 +2025,65 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     }
                     app.tracking_mouse = true;
                 }
+                if let Some(mut idx) = app.dragging_tab {
+                    if !app.drag_active && (x - app.drag_start_x).abs() > 6.0 * app.dpi_scale {
+                        app.drag_active = true;
+                        app.hide_tooltip();
+                    }
+                    if app.drag_active && app.tabs.len() > 1 {
+                        let mut reordered = false;
+                        // Keep the dragged tab glued smoothly under the pointer.
+                        app.drag_offset_x = x - app.drag_start_x;
+                        while idx > 0 {
+                            let prev_mid = (app.layout.tab_rects[idx - 1].left
+                                + app.layout.tab_rects[idx - 1].right)
+                                * 0.5;
+                            let step = app.layout.tab_rects[idx].left
+                                - app.layout.tab_rects[idx - 1].left;
+                            if x < prev_mid {
+                                app.tabs.swap(idx, idx - 1);
+                                // Displaced neighbor slides smoothly from its old slot to its new slot.
+                                app.tabs[idx].x_offset.value -= step;
+                                app.tabs[idx].x_offset.set_target(0.0);
+                                app.drag_start_x -= step;
+                                app.drag_offset_x = x - app.drag_start_x;
+                                idx -= 1;
+                                app.active_index = idx;
+                                app.dragging_tab = Some(idx);
+                                reordered = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        while idx + 1 < app.tabs.len() {
+                            let next_mid = (app.layout.tab_rects[idx + 1].left
+                                + app.layout.tab_rects[idx + 1].right)
+                                * 0.5;
+                            let step = app.layout.tab_rects[idx + 1].left
+                                - app.layout.tab_rects[idx].left;
+                            if x > next_mid {
+                                app.tabs.swap(idx, idx + 1);
+                                app.tabs[idx].x_offset.value += step;
+                                app.tabs[idx].x_offset.set_target(0.0);
+                                app.drag_start_x += step;
+                                app.drag_offset_x = x - app.drag_start_x;
+                                idx += 1;
+                                app.active_index = idx;
+                                app.dragging_tab = Some(idx);
+                                reordered = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if reordered {
+                            app.relayout();
+                            app.start_animation();
+                        } else {
+                            app.request_paint();
+                        }
+                    }
+                    return;
+                }
                 let next = app.layout.hit_test(x, y);
                 if next != app.hover {
                     app.hover = next;
@@ -1992,17 +2106,24 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut start_drag = false;
+            let mut start_tab_drag = false;
             with_app(|app| {
                 let target = app.layout.hit_test(x, y);
                 if target == HitTarget::CaptionDrag {
                     app.hide_tooltip();
                     start_drag = true;
+                } else if let HitTarget::Tab(i) = target {
+                    app.select_tab(i);
+                    app.dragging_tab = Some(i);
+                    app.drag_start_x = x;
+                    app.drag_offset_x = 0.0;
+                    app.drag_active = false;
+                    start_tab_drag = true;
                 } else {
                     app.handle_click(target);
                 }
             });
-            // Run the modal HTCAPTION drag/snap loop OUTSIDE the APP borrow so
-            // WM_SIZE (SIZE_MAXIMIZED / SIZE_RESTORED) always executes relayout().
+            // Run the modal HTCAPTION drag/snap loop or SetCapture OUTSIDE the APP borrow.
             if start_drag {
                 unsafe {
                     let _ = ReleaseCapture();
@@ -2013,8 +2134,37 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         Some(LPARAM(0)),
                     );
                 }
+            } else if start_tab_drag {
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
             }
             return LRESULT(0);
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let mut was_dragging = false;
+            with_app(|app| {
+                if let Some(di) = app.dragging_tab.take() {
+                    if app.drag_active {
+                        if let Some(tab) = app.tabs.get_mut(di) {
+                            tab.x_offset.value = app.drag_offset_x;
+                            tab.x_offset.set_target(0.0);
+                        }
+                        app.start_animation();
+                    }
+                    app.drag_offset_x = 0.0;
+                    app.drag_active = false;
+                    was_dragging = true;
+                }
+            });
+            if was_dragging && msg == WM_LBUTTONUP {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            if msg == WM_LBUTTONUP {
+                return LRESULT(0);
+            }
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
@@ -2132,11 +2282,19 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             return LRESULT(0);
         }
         WM_DESTROY => {
-            APP.with(|cell| {
+            let cleanup_dir = APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
+                    let dir = guard.as_ref().and_then(|a| a.incognito_dir.clone());
                     *guard = None;
+                    dir
+                } else {
+                    None
                 }
             });
+            if let Some(dir) = cleanup_dir {
+                // Best-effort cleanup after WebView2 exits.
+                let _ = std::fs::remove_dir_all(&dir);
+            }
             unsafe {
                 PostQuitMessage(0);
             }
@@ -2200,7 +2358,14 @@ fn load_embedded_icon(preferred_size: u32) -> Option<HICON> {
     }
 }
 
+fn spawn_incognito_window() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--incognito").spawn();
+    }
+}
+
 fn main() -> windows::core::Result<()> {
+    let incognito = std::env::args().any(|a| a == "--incognito");
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -2227,11 +2392,16 @@ fn main() -> windows::core::Result<()> {
         RegisterClassExW(&wc);
     }
 
+    let win_title = if incognito {
+        w!("Rhombus Browser — Incognito")
+    } else {
+        w!("Rhombus Browser")
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("Rhombus Browser"),
+            win_title,
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -2270,7 +2440,7 @@ fn main() -> windows::core::Result<()> {
     }
 
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
-    let app = RhombusApp::new(hwnd, omnibox, dpi / 96.0);
+    let app = RhombusApp::new(hwnd, omnibox, dpi / 96.0, incognito);
     APP.with(|cell| {
         *cell.borrow_mut() = Some(app);
     });

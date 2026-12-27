@@ -415,14 +415,30 @@ impl ShieldEngine {
 }
 
 /// Returns the lightweight inline HTML start page (zero network, instant load).
-pub fn build_newtab_html(palette: &crate::theme::Palette) -> String {
+pub fn build_newtab_html(palette: &crate::theme::Palette, incognito: bool) -> String {
     let bg = palette.tab_strip_bg.to_css_hex();
     let fg = palette.text_primary.to_css_hex();
     let muted = palette.text_muted.to_css_hex();
     let card = palette.toolbar_bg.to_css_hex();
     let border = palette.omnibox_border.to_css_hex();
-    let accent = palette.accent.to_css_hex();
+    let accent = if incognito {
+        "#a855f7".to_string()
+    } else {
+        palette.accent.to_css_hex()
+    };
     let shield = palette.shield_active.to_css_hex();
+    let title_text = if incognito { "Rhombus Incognito" } else { "Rhombus" };
+    let hint_html = if incognito {
+        r#"Incognito mode &bull; History, cookies &amp; site data are not saved &bull; Ad Shield active"#
+    } else {
+        r#"<a href="rhombus://bookmarks" style="color:inherit;text-decoration:none;">Bookmarks</a> &bull;
+      <a href="rhombus://history" style="color:inherit;text-decoration:none;">History</a> &bull;
+      <a href="rhombus://downloads" style="color:inherit;text-decoration:none;">Downloads</a> &bull;
+      <a href="rhombus://cookies" style="color:inherit;text-decoration:none;">Cookies</a> &bull;
+      <a href="rhombus://settings" style="color:inherit;text-decoration:none;">Settings</a> &bull;
+      <a href="rhombus://incognito" style="color:inherit;text-decoration:none;">Incognito</a> &bull;
+      Ad Shield active"#
+    };
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -521,7 +537,7 @@ pub fn build_newtab_html(palette: &crate::theme::Palette) -> String {
   <div class="wrap">
     <div class="brand">
       <div class="logo"></div>
-      <h1>Rhombus</h1>
+      <h1>{title_text}</h1>
     </div>
     <form action="rhombus://search" method="get">
       <input type="search" name="q" placeholder="Search the web privately..." />
@@ -533,12 +549,7 @@ pub fn build_newtab_html(palette: &crate::theme::Palette) -> String {
       <a href="https://www.youtube.com">YouTube</a>
     </div>
     <div class="hint">
-      <a href="rhombus://bookmarks" style="color:inherit;text-decoration:none;">Bookmarks</a> &bull;
-      <a href="rhombus://history" style="color:inherit;text-decoration:none;">History</a> &bull;
-      <a href="rhombus://downloads" style="color:inherit;text-decoration:none;">Downloads</a> &bull;
-      <a href="rhombus://cookies" style="color:inherit;text-decoration:none;">Cookies</a> &bull;
-      <a href="rhombus://settings" style="color:inherit;text-decoration:none;">Settings</a> &bull;
-      Ad Shield active
+      {hint_html}
     </div>
   </div>
 </body>

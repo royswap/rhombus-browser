@@ -845,9 +845,14 @@ pub fn clear_all_cookies(wv: &ICoreWebView2) {
     }
 }
 
-pub fn navigate_webview(wv: &ICoreWebView2, url: &str, palette: &crate::theme::Palette) {
+pub fn navigate_webview(
+    wv: &ICoreWebView2,
+    url: &str,
+    palette: &crate::theme::Palette,
+    incognito: bool,
+) {
     if url == "rhombus://newtab" || url.is_empty() {
-        let html = build_newtab_html(palette);
+        let html = build_newtab_html(palette, incognito);
         unsafe {
             let _ = wv.NavigateToString(&HSTRING::from(html));
         }
