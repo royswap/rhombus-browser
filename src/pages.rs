@@ -3,6 +3,7 @@
 
 use crate::storage::{Bookmark, HistoryEntry, SEARCH_ENGINES, Settings, url_encode_query};
 use crate::theme::{Palette, ThemePreset};
+use crate::updater::{CURRENT_VERSION, UpdateState};
 use crate::warp::{WARP_PROXY_PORT, WarpStatus};
 
 struct ThemeColors {
@@ -352,6 +353,7 @@ pub fn build_settings_html(
     warp_status: &WarpStatus,
     launch_warp_enabled: bool,
     warp_message: Option<&str>,
+    update_state: &UpdateState,
 ) -> String {
     // 1. Search engine cards
     let engine_cards = SEARCH_ENGINES
@@ -404,15 +406,17 @@ pub fn build_settings_html(
         .join("\n");
 
     // 3. Cloudflare 1.1.1.1 / WARP browser-only section
-    let badge_cls = if settings.warp_enabled && warp_status.connected {
+    let badge_cls = if settings.warp_enabled && warp_status.connected && warp_status.proxy_listening {
         "badge on"
     } else {
         "badge"
     };
     let badge_text = if !warp_status.installed {
         "WARP CLI not found"
-    } else if settings.warp_enabled && warp_status.connected {
+    } else if settings.warp_enabled && warp_status.connected && warp_status.proxy_listening {
         "Connected (Browser Only)"
+    } else if settings.warp_enabled && warp_status.connected {
+        "Proxy Port Offline"
     } else if settings.warp_enabled {
         "Enabled (Needs Connect)"
     } else {
@@ -447,7 +451,7 @@ pub fn build_settings_html(
 
     let restart_notice = if settings.warp_enabled != launch_warp_enabled {
         r#"<div class="notice">
-  <span>Restart Rhombus so WebView2 applies the updated browser-only proxy &amp; 1.1.1.1 DoH routing.</span>
+  <span>Restart Rhombus to apply changes.</span>
   <a class="btn btn-accent" href="rhombus://restart">Restart Rhombus</a>
 </div>"#
             .to_string()
@@ -455,14 +459,82 @@ pub fn build_settings_html(
         String::new()
     };
 
-    let msg_notice = warp_message
-        .map(|m| {
-            format!(
-                r#"<div class="notice"><span>{}</span></div>"#,
-                escape_html(m)
+    let _ = (badge_cls, badge_text, warp_controls, restart_notice, warp_message);
+
+    // 4. In-app updates section
+    let (upd_badge_cls, upd_badge_text, upd_actions, upd_notes) = match update_state {
+        UpdateState::Idle => (
+            "badge",
+            format!("v{CURRENT_VERSION}"),
+            r#"<a class="btn" href="rhombus://check-update">Check for Updates</a>"#.to_string(),
+            String::new(),
+        ),
+        UpdateState::Checking => (
+            "badge",
+            "Checking...".to_string(),
+            r#"<span class="sub" style="margin-top:0;">Contacting GitHub Releases...</span>"#
+                .to_string(),
+            String::new(),
+        ),
+        UpdateState::UpToDate => (
+            "badge on",
+            "Up to date".to_string(),
+            r#"<a class="btn" href="rhombus://check-update">Check Again</a>"#.to_string(),
+            String::new(),
+        ),
+        UpdateState::Available(info) => {
+            let notes = if info.release_notes.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<div class="sub" style="margin-top:10px;white-space:pre-line;">{}</div>"#,
+                    escape_html(&info.release_notes)
+                )
+            };
+            let btn = if info.installer_url.is_some() {
+                format!(
+                    r#"<a class="btn btn-accent" href="rhombus://download-update">Download &amp; Update to {}</a>"#,
+                    escape_html(&info.latest_version)
+                )
+            } else {
+                r#"<span class="sub" style="margin-top:0;">Installer asset not yet published for this release.</span>"#
+                    .to_string()
+            };
+            (
+                "badge on",
+                format!("Update available: {}", escape_html(&info.latest_version)),
+                format!(
+                    r#"{btn} <a class="btn" href="rhombus://check-update">Refresh</a>"#
+                ),
+                notes,
             )
-        })
-        .unwrap_or_default();
+        }
+        UpdateState::Downloading(ver) => (
+            "badge",
+            format!("Downloading {ver}..."),
+            r#"<span class="sub" style="margin-top:0;">Downloading Windows installer in background...</span>"#
+                .to_string(),
+            String::new(),
+        ),
+        UpdateState::ReadyToInstall { version, .. } => (
+            "badge on",
+            format!("Ready: {}", escape_html(version)),
+            format!(
+                r#"<a class="btn btn-accent" href="rhombus://install-update">Install {} &amp; Restart</a>"#,
+                escape_html(version)
+            ),
+            String::new(),
+        ),
+        UpdateState::Error(err) => (
+            "badge",
+            "Error".to_string(),
+            format!(
+                r#"<a class="btn" href="rhombus://check-update">Retry</a> <span class="sub" style="margin-top:0;">{}</span>"#,
+                escape_html(err)
+            ),
+            String::new(),
+        ),
+    };
 
     let body = format!(
         r#"<div class="section">
@@ -492,14 +564,13 @@ pub fn build_settings_html(
 <div class="section">
   <div class="section-head">
     <div>
-      <h2>Cloudflare 1.1.1.1 WARP (Browser Only)</h2>
-      <div class="sub">Uses WARP's local SOCKS5 proxy mode and 1.1.1.1 DNS-over-HTTPS strictly inside Rhombus. Other apps and Windows network settings are never modified.</div>
+      <h2>Updates</h2>
+      <div class="sub">Current version: <b>v{CURRENT_VERSION}</b> • Downloads and installs updates directly inside Rhombus.</div>
     </div>
-    <span class="{badge_cls}">{badge_text}</span>
+    <span class="{upd_badge_cls}">{upd_badge_text}</span>
   </div>
-  {warp_controls}
-  {restart_notice}
-  {msg_notice}
+  <div class="row">{upd_actions}</div>
+  {upd_notes}
 </div>"#,
     );
 

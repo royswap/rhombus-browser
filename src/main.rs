@@ -7,6 +7,7 @@ mod pages;
 mod storage;
 mod theme;
 mod ui;
+mod updater;
 mod warp;
 
 use crate::adblock::ShieldEngine;
@@ -31,7 +32,7 @@ use crate::ui::{ChromeDrawState, ChromeLayout, HitTarget, render_chrome};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -90,6 +91,7 @@ struct RhombusApp {
     bookmarks: Vec<Bookmark>,
     history: Vec<HistoryEntry>,
     shield: Arc<RwLock<ShieldEngine>>,
+    update_state: Arc<Mutex<updater::UpdateState>>,
     pending: Rc<RefCell<PendingEvents>>,
     env: Option<ICoreWebView2Environment>,
     tabs: Vec<Tab>,
@@ -125,6 +127,9 @@ impl RhombusApp {
             storage.data_dir.clone(),
             storage.engine_cache_path(),
         );
+        // Silently check GitHub Releases for app updates in the background.
+        let update_state = Arc::new(Mutex::new(updater::UpdateState::Idle));
+        updater::spawn_update_check(hwnd, Arc::clone(&update_state));
 
         let theme_preset = ThemePreset::from_id(&settings.theme);
         let launch_warp_enabled = settings.warp_enabled;
@@ -153,6 +158,7 @@ impl RhombusApp {
             bookmarks,
             history,
             shield,
+            update_state,
             pending: Rc::new(RefCell::new(PendingEvents::default())),
             env: None,
             tabs: Vec::new(),
@@ -175,19 +181,16 @@ impl RhombusApp {
         app.active_index = 0;
 
         let potato_mode = app.settings.potato_mode;
-        let warp_enabled = app.settings.warp_enabled;
         app.apply_dwm_attributes();
         app.apply_edit_font();
         app.relayout();
         app.sync_omnibox_text();
-        if warp_enabled {
-            let _ = crate::warp::enable_browser_only();
-        }
+        // WARP proxy mode temporarily disabled.
         init_environment(
             hwnd,
             &app.storage.webview_data_dir,
             potato_mode,
-            warp_enabled,
+            false,
             Rc::clone(&app.pending),
         );
         app
@@ -434,7 +437,12 @@ impl RhombusApp {
             active_blocked_count: active_blocked,
             active_is_bookmarked,
             potato_mode: self.settings.potato_mode,
-            warp_active: self.launch_warp_enabled,
+            warp_active: false,
+            update_available: self
+                .update_state
+                .lock()
+                .map(|u| u.has_update())
+                .unwrap_or(false),
         };
         render_chrome(&mut self.renderer, &self.layout, &state);
     }
@@ -622,12 +630,18 @@ impl RhombusApp {
 
     fn render_settings_page(&mut self, index: usize, warp_message: Option<&str>) {
         let warp_status = crate::warp::query_status();
+        let upd = self
+            .update_state
+            .lock()
+            .map(|u| u.clone())
+            .unwrap_or(updater::UpdateState::Idle);
         let html = build_settings_html(
             &self.settings,
             &self.palette,
             &warp_status,
             self.launch_warp_enabled,
             warp_message,
+            &upd,
         );
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.url = "rhombus://settings".into();
@@ -700,10 +714,60 @@ impl RhombusApp {
             }
             return;
         }
+        if target == "rhombus://check-update" {
+            updater::spawn_update_check(self.hwnd, Arc::clone(&self.update_state));
+            self.render_settings_page(index, None);
+            return;
+        }
+        if target == "rhombus://download-update" {
+            let info_opt = self.update_state.lock().ok().and_then(|u| match &*u {
+                updater::UpdateState::Available(info) => Some(info.clone()),
+                _ => None,
+            });
+            if let Some(info) = info_opt {
+                updater::spawn_update_download(
+                    self.hwnd,
+                    Arc::clone(&self.update_state),
+                    info,
+                    self.storage.data_dir.clone(),
+                );
+            }
+            self.render_settings_page(index, None);
+            return;
+        }
+        if target == "rhombus://install-update" {
+            let path_opt = self.update_state.lock().ok().and_then(|u| match &*u {
+                updater::UpdateState::ReadyToInstall { installer_path, .. } => {
+                    Some(installer_path.clone())
+                }
+                _ => None,
+            });
+            if let Some(path) = path_opt {
+                match updater::launch_installer(&path) {
+                    Ok(()) => {
+                        self.save_on_close();
+                        unsafe {
+                            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    Err(err) => {
+                        self.render_settings_page(index, Some(&err));
+                    }
+                }
+            }
+            return;
+        }
         if target == "rhombus://restart" {
             self.save_on_close();
             if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).spawn();
+                // Delay relaunch so this process and its WebView2 tree exit completely.
+                let exe_escaped = exe.to_string_lossy().replace('\'', "''");
+                let ps_cmd = format!("Start-Sleep -Seconds 2; Start-Process -FilePath '{exe_escaped}'");
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                    .creation_flags(0x0800_0000)
+                    .spawn();
             }
             unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -862,10 +926,21 @@ impl RhombusApp {
                 },
                 Some((self.layout.shield_btn.left - 140.0, self.layout.shield_btn.bottom + 6.0)),
             ),
-            HitTarget::SettingsButton => (
-                "Settings (Ctrl+,)",
-                Some((self.layout.settings_btn.left - 86.0, self.layout.settings_btn.bottom + 6.0)),
-            ),
+            HitTarget::SettingsButton => {
+                let has_upd = self
+                    .update_state
+                    .lock()
+                    .map(|u| u.has_update())
+                    .unwrap_or(false);
+                (
+                    if has_upd {
+                        "Settings (Ctrl+,) — Update available"
+                    } else {
+                        "Settings (Ctrl+,)"
+                    },
+                    Some((self.layout.settings_btn.left - 130.0, self.layout.settings_btn.bottom + 6.0)),
+                )
+            }
             HitTarget::NewTabButton => ("New tab (Ctrl+T)", Some((self.layout.new_tab_btn.left, self.layout.new_tab_btn.bottom + 6.0))),
             HitTarget::TabClose(i) => (
                 "Close tab (Ctrl+W)",
@@ -1676,6 +1751,23 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 let cache = app.storage.engine_cache_path();
                 if let Ok(mut guard) = app.shield.write() {
                     guard.reload_from_cache(&cache);
+                }
+            });
+            return LRESULT(0);
+        }
+        crate::updater::WM_RHOMBUS_UPDATE_STATUS => {
+            with_app(|app| {
+                // Live-refresh any open Settings tab when update status changes.
+                let active = app.active_index;
+                if app
+                    .tabs
+                    .get(active)
+                    .map(|t| t.url == "rhombus://settings")
+                    .unwrap_or(false)
+                {
+                    app.render_settings_page(active, None);
+                } else {
+                    app.request_paint();
                 }
             });
             return LRESULT(0);

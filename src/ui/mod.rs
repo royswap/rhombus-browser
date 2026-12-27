@@ -248,6 +248,7 @@ pub struct ChromeDrawState<'a> {
     pub active_is_bookmarked: bool,
     pub potato_mode: bool,
     pub warp_active: bool,
+    pub update_available: bool,
 }
 
 pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &ChromeDrawState<'_>) {
@@ -529,16 +530,21 @@ pub fn render_chrome(renderer: &mut GpuRenderer, layout: &ChromeLayout, state: &
         layout.settings_btn,
         p.icon_color,
     );
-    if state.warp_active {
-        let dot_r = 3.2 * s;
+    if state.update_available || state.warp_active {
+        let dot_r = 3.4 * s;
         let cx = layout.settings_btn.right - 5.0 * s;
         let cy = layout.settings_btn.top + 5.0 * s;
+        let dot_color = if state.update_available {
+            p.accent
+        } else {
+            p.shield_active
+        };
         GpuRenderer::fill_rounded_rect(
             target,
             brush,
             rect(cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r),
             dot_r,
-            p.shield_active,
+            dot_color,
         );
     }
 
