@@ -1,0 +1,312 @@
+//! Lightweight local storage for Rhombus (settings, bookmarks, history, allowlist).
+//! Always starts a fresh session on launch for minimal startup RAM and fast boot.
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_HISTORY_ENTRIES: usize = 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Bookmark {
+    pub title: String,
+    pub url: String,
+    pub added_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub title: String,
+    pub url: String,
+    pub visited_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub search_engine_url: String,
+    pub adblock_enabled: bool,
+    #[serde(default)]
+    pub potato_mode: bool,
+    pub low_memory_secs: u64,
+    pub suspend_secs: u64,
+    pub discard_secs: u64,
+    pub allowlist: HashSet<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            search_engine_url: "https://duckduckgo.com/?q={query}".to_string(),
+            adblock_enabled: true,
+            potato_mode: false,
+            // Aggressive RAM-saving defaults:
+            low_memory_secs: 10,
+            suspend_secs: 60,
+            discard_secs: 300,
+            allowlist: HashSet::new(),
+        }
+    }
+}
+
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub struct AppStorage {
+    pub data_dir: PathBuf,
+    pub webview_data_dir: PathBuf,
+}
+
+impl AppStorage {
+    pub fn new() -> Self {
+        let data_dir = ProjectDirs::from("", "", "Rhombus")
+            .map(|p| p.data_local_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".rhombus_data"));
+        let webview_data_dir = data_dir.join("webview2");
+        let _ = fs::create_dir_all(&webview_data_dir);
+        Self {
+            data_dir,
+            webview_data_dir,
+        }
+    }
+
+    pub fn engine_cache_path(&self) -> PathBuf {
+        self.data_dir.join("engine.dat")
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.data_dir.join("settings.json")
+    }
+
+    fn bookmarks_path(&self) -> PathBuf {
+        self.data_dir.join("bookmarks.json")
+    }
+
+    fn history_path(&self) -> PathBuf {
+        self.data_dir.join("history.json")
+    }
+
+    pub fn load_settings(&self) -> Settings {
+        fs::read_to_string(self.settings_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) {
+        if let Ok(json) = serde_json::to_string_pretty(settings) {
+            let _ = fs::write(self.settings_path(), json);
+        }
+    }
+
+    pub fn load_bookmarks(&self) -> Vec<Bookmark> {
+        fs::read_to_string(self.bookmarks_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_bookmarks(&self, bookmarks: &[Bookmark]) {
+        if let Ok(json) = serde_json::to_string_pretty(bookmarks) {
+            let _ = fs::write(self.bookmarks_path(), json);
+        }
+    }
+
+    pub fn load_history(&self) -> Vec<HistoryEntry> {
+        fs::read_to_string(self.history_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_history(&self, history: &[HistoryEntry]) {
+        if let Ok(json) = serde_json::to_string_pretty(history) {
+            let _ = fs::write(self.history_path(), json);
+        }
+    }
+}
+
+/// Inserts a history entry at the front, deduplicating consecutive visits to the same URL.
+pub fn push_history(history: &mut Vec<HistoryEntry>, url: &str, title: &str) {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return;
+    }
+    let clean_title = if title.trim().is_empty() {
+        url.to_string()
+    } else {
+        title.trim().to_string()
+    };
+    if let Some(first) = history.first_mut() {
+        if first.url == url {
+            first.title = clean_title;
+            first.visited_at = unix_now_secs();
+            return;
+        }
+    }
+    history.insert(
+        0,
+        HistoryEntry {
+            title: clean_title,
+            url: url.to_string(),
+            visited_at: unix_now_secs(),
+        },
+    );
+    if history.len() > MAX_HISTORY_ENTRIES {
+        history.truncate(MAX_HISTORY_ENTRIES);
+    }
+}
+
+/// Toggles a bookmark for the given URL. Returns `true` if now bookmarked, `false` if removed.
+pub fn toggle_bookmark(bookmarks: &mut Vec<Bookmark>, url: &str, title: &str) -> bool {
+    if let Some(pos) = bookmarks.iter().position(|b| b.url == url) {
+        bookmarks.remove(pos);
+        false
+    } else {
+        let clean_title = if title.trim().is_empty() {
+            url.to_string()
+        } else {
+            title.trim().to_string()
+        };
+        bookmarks.insert(
+            0,
+            Bookmark {
+                title: clean_title,
+                url: url.to_string(),
+                added_at: unix_now_secs(),
+            },
+        );
+        true
+    }
+}
+
+/// Converts omnibox user input into a navigable URL, internal `rhombus://` page, or search query.
+pub fn resolve_omnibox_input(raw: &str, search_template: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "rhombus://newtab".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "rhombus://newtab" || lower == "about:blank" {
+        return "rhombus://newtab".to_string();
+    }
+    if matches!(
+        lower.as_str(),
+        "rhombus://history" | "rhombus://bookmarks" | "rhombus://cookies"
+    ) {
+        return lower;
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) {
+        if !rest.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if trimmed.starts_with("file://") || trimmed.starts_with("data:") {
+        return trimmed.to_string();
+    }
+
+    let has_space = trimmed.contains(char::is_whitespace);
+    let looks_like_localhost = trimmed == "localhost"
+        || trimmed.starts_with("localhost:")
+        || trimmed.starts_with("localhost/");
+    let looks_like_ip_or_domain = !has_space
+        && trimmed.contains('.')
+        && !trimmed.starts_with('.')
+        && !trimmed.ends_with('.');
+
+    if looks_like_localhost {
+        format!("http://{trimmed}")
+    } else if looks_like_ip_or_domain {
+        format!("https://{trimmed}")
+    } else {
+        let encoded = url_encode_query(trimmed);
+        search_template.replace("{query}", &encoded)
+    }
+}
+
+fn url_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts the host/origin key from a URL for the per-site shield allowlist.
+pub fn extract_host(url: &str) -> Option<String> {
+    let after_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host_port = after_scheme.split('/').next()?;
+    let host = host_port.split('?').next()?;
+    let host = host.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omnibox_url_vs_search_and_internal_pages() {
+        let tpl = "https://duckduckgo.com/?q={query}";
+        assert_eq!(resolve_omnibox_input("example.com", tpl), "https://example.com");
+        assert_eq!(resolve_omnibox_input("https://rust-lang.org", tpl), "https://rust-lang.org");
+        assert_eq!(resolve_omnibox_input("localhost:3000/app", tpl), "http://localhost:3000/app");
+        assert_eq!(
+            resolve_omnibox_input("rust webview2 browser", tpl),
+            "https://duckduckgo.com/?q=rust+webview2+browser"
+        );
+        assert_eq!(resolve_omnibox_input("", tpl), "rhombus://newtab");
+        assert_eq!(resolve_omnibox_input("rhombus://history", tpl), "rhombus://history");
+        assert_eq!(resolve_omnibox_input("rhombus://bookmarks", tpl), "rhombus://bookmarks");
+        assert_eq!(resolve_omnibox_input("rhombus://cookies", tpl), "rhombus://cookies");
+    }
+
+    #[test]
+    fn host_extraction() {
+        assert_eq!(extract_host("https://Example.COM:8443/path?a=1"), Some("example.com".into()));
+        assert_eq!(extract_host("http://news.ycombinator.com/"), Some("news.ycombinator.com".into()));
+        assert_eq!(extract_host("rhombus://newtab"), None);
+    }
+
+    #[test]
+    fn bookmark_toggle_works() {
+        let mut bms = Vec::new();
+        assert!(toggle_bookmark(&mut bms, "https://rust-lang.org", "Rust"));
+        assert_eq!(bms.len(), 1);
+        assert!(!toggle_bookmark(&mut bms, "https://rust-lang.org", "Rust"));
+        assert!(bms.is_empty());
+    }
+
+    #[test]
+    fn history_dedupes_consecutive_and_ignores_internal() {
+        let mut hist = Vec::new();
+        push_history(&mut hist, "rhombus://newtab", "New Tab");
+        assert!(hist.is_empty());
+        push_history(&mut hist, "https://example.com", "Loading...");
+        push_history(&mut hist, "https://example.com", "Example Domain");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].title, "Example Domain");
+    }
+}

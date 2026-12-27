@@ -1,0 +1,505 @@
+//! Shared WebView2 environment and tab creation/event wiring.
+
+pub mod tab;
+
+use crate::adblock::{ShieldEngine, build_newtab_html};
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, RwLock};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationStartingEventArgs,
+    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2WebResourceRequestedEventArgs,
+    ICoreWebView2_22,
+};
+use webview2_com::{
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    WebResourceRequestedEventHandler,
+};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::{HSTRING, Interface, PWSTR};
+
+/// Custom WM_APP messages posted from WebView2 callbacks back to the main window.
+pub const WM_RHOMBUS_TAB_UPDATED: u32 = 0x8001;
+pub const WM_RHOMBUS_AD_BLOCKED: u32 = 0x8002;
+pub const WM_RHOMBUS_ENV_READY: u32 = 0x8003;
+pub const WM_RHOMBUS_NEW_TAB_REQUEST: u32 = 0x8004;
+pub const WM_RHOMBUS_INTERNAL_NAV: u32 = 0x8005;
+
+/// Balanced, low-RAM & low-GPU Chromium launch flags for WebView2.
+/// Leaves WebView2's default D3D11 compositor active instead of forcing heavy full-page GPU rasterization.
+pub const BROWSER_ARGS: &str = "\
+--process-per-site \
+--renderer-process-limit=2 \
+--disable-site-isolation-trials \
+--disk-cache-size=67108864 \
+--media-cache-size=33554432 \
+--js-flags=--optimize-for-size \
+--disable-background-networking \
+--disable-breakpad \
+--disable-component-update \
+--disable-default-apps \
+--disable-domain-reliability \
+--disable-extensions \
+--disable-plugins-discovery \
+--disable-sync \
+--metrics-recording-only \
+--disable-features=msEdgeSidebar,msEdgeShopping,msEdgeCollections,Translate,MediaRouter,OptimizationHints";
+
+#[derive(Default)]
+pub struct PendingEvents {
+    pub env: Option<ICoreWebView2Environment>,
+    pub new_tab_urls: Vec<String>,
+    pub internal_navs: Vec<(u64, String)>,
+    pub created_tabs: Vec<(u64, ICoreWebView2Controller, ICoreWebView2)>,
+}
+
+/// Initializes the single shared `CoreWebView2Environment` asynchronously.
+pub fn init_environment(
+    hwnd: HWND,
+    user_data_dir: &Path,
+    potato_mode: bool,
+    pending: Rc<RefCell<PendingEvents>>,
+) {
+    let options: ICoreWebView2EnvironmentOptions = {
+        let opts = CoreWebView2EnvironmentOptions::default();
+        let args = if potato_mode {
+            format!("{BROWSER_ARGS} --disable-gpu-compositing")
+        } else {
+            BROWSER_ARGS.to_string()
+        };
+        unsafe {
+            let _ = opts.set_additional_browser_arguments(args);
+        }
+        opts.into()
+    };
+
+    let data_dir_h = HSTRING::from(user_data_dir.to_string_lossy().as_ref());
+    let hwnd_val = hwnd.0 as isize;
+    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |res, env_opt| {
+            if res.is_ok() {
+                if let Some(env) = env_opt {
+                    pending.borrow_mut().env = Some(env);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(HWND(hwnd_val as *mut _)),
+                            WM_RHOMBUS_ENV_READY,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        },
+    ));
+
+    unsafe {
+        let _ = CreateCoreWebView2EnvironmentWithOptions(
+            None,
+            &data_dir_h,
+            &options,
+            &handler,
+        );
+    }
+}
+
+/// Requests creation of a WebView2 controller for a specific tab ID.
+pub fn create_tab_controller(
+    env: &ICoreWebView2Environment,
+    hwnd: HWND,
+    tab_id: u64,
+    pending: Rc<RefCell<PendingEvents>>,
+) {
+    let hwnd_val = hwnd.0 as isize;
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |res, ctrl_opt| {
+            if res.is_ok() {
+                if let Some(ctrl) = ctrl_opt {
+                    if let Ok(wv) = unsafe { ctrl.CoreWebView2() } {
+                        pending.borrow_mut().created_tabs.push((tab_id, ctrl, wv));
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(HWND(hwnd_val as *mut _)),
+                                WM_RHOMBUS_TAB_UPDATED,
+                                windows::Win32::Foundation::WPARAM(tab_id as usize),
+                                windows::Win32::Foundation::LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    ));
+
+    unsafe {
+        let _ = env.CreateCoreWebView2Controller(hwnd, &handler);
+    }
+}
+
+/// Shared callback payload updated by WebView2 COM event handlers.
+pub struct TabEventSink {
+    pub hwnd: HWND,
+    pub tab_id: u64,
+    pub shield: Arc<RwLock<ShieldEngine>>,
+    pub pending: Rc<RefCell<PendingEvents>>,
+    pub env: ICoreWebView2Environment,
+    pub title: Rc<RefCell<Option<String>>>,
+    pub url: Rc<RefCell<Option<String>>>,
+    pub loading: Rc<RefCell<Option<bool>>>,
+    pub nav_state: Rc<RefCell<Option<(bool, bool)>>>,
+    pub blocked_delta: Rc<RefCell<u64>>,
+}
+
+/// Wires adblock interception, cosmetic hiding, navigation tracking, and popup handling.
+pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
+    // 1. Optimize WebView2 settings: keep modern UX fast, remove unused clutter
+    if let Ok(settings) = unsafe { wv.Settings() } {
+        unsafe {
+            let _ = settings.SetAreDefaultContextMenusEnabled(true);
+            let _ = settings.SetAreDevToolsEnabled(true);
+            let _ = settings.SetIsStatusBarEnabled(false);
+            let _ = settings.SetIsZoomControlEnabled(true);
+            let _ = settings.SetIsBuiltInErrorPageEnabled(true);
+        }
+    }
+
+    // 2. Register WebResourceRequested filter for all resource types
+    unsafe {
+        let all_ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+        if let Ok(wv22) = wv.cast::<ICoreWebView2_22>() {
+            let _ = wv22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                &HSTRING::from("*"),
+                all_ctx,
+                webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            );
+        } else {
+            let _ = wv.AddWebResourceRequestedFilter(&HSTRING::from("*"), all_ctx);
+        }
+    }
+
+    // 3. Ad & tracker blocking handler
+    {
+        let sink = Rc::clone(&sink);
+        let handler = WebResourceRequestedEventHandler::create(Box::new(
+            move |sender_opt, args_opt| {
+                let (Some(sender), Some(args)) = (sender_opt, args_opt) else {
+                    return Ok(());
+                };
+                handle_web_resource_requested(&sender, &args, &sink);
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_WebResourceRequested(&handler, &mut token);
+        }
+    }
+
+    // 4. DocumentTitleChanged
+    {
+        let sink = Rc::clone(&sink);
+        let handler = DocumentTitleChangedEventHandler::create(Box::new(move |wv_opt, _| {
+            if let Some(w) = wv_opt {
+                let mut pw = PWSTR::null();
+                if unsafe { w.DocumentTitle(&mut pw) }.is_ok() && !pw.is_null() {
+                    let title = unsafe { pw.to_string() }.unwrap_or_default();
+                    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+                    *sink.title.borrow_mut() = Some(title);
+                    post_tab_update(sink.hwnd, sink.tab_id);
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_DocumentTitleChanged(&handler, &mut token);
+        }
+    }
+
+    // 5. SourceChanged
+    {
+        let sink = Rc::clone(&sink);
+        let handler = SourceChangedEventHandler::create(Box::new(move |wv_opt, _| {
+            if let Some(w) = wv_opt {
+                let mut pw = PWSTR::null();
+                if unsafe { w.Source(&mut pw) }.is_ok() && !pw.is_null() {
+                    let url = unsafe { pw.to_string() }.unwrap_or_default();
+                    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+                    if !url.starts_with("data:text/html") {
+                        *sink.url.borrow_mut() = Some(url);
+                    }
+                    post_tab_update(sink.hwnd, sink.tab_id);
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_SourceChanged(&handler, &mut token);
+        }
+    }
+
+    // 6. HistoryChanged (back/forward buttons)
+    {
+        let sink = Rc::clone(&sink);
+        let handler = HistoryChangedEventHandler::create(Box::new(move |wv_opt, _| {
+            if let Some(w) = wv_opt {
+                let mut back = windows::core::BOOL::default();
+                let mut fwd = windows::core::BOOL::default();
+                unsafe {
+                    let _ = w.CanGoBack(&mut back);
+                    let _ = w.CanGoForward(&mut fwd);
+                }
+                *sink.nav_state.borrow_mut() = Some((back.as_bool(), fwd.as_bool()));
+                post_tab_update(sink.hwnd, sink.tab_id);
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_HistoryChanged(&handler, &mut token);
+        }
+    }
+
+    // 7. NavigationStarting (loading bar + internal rhombus:// links + cosmetic CSS injection)
+    {
+        let sink = Rc::clone(&sink);
+        let handler = NavigationStartingEventHandler::create(Box::new(
+            move |wv_opt, args_opt: Option<ICoreWebView2NavigationStartingEventArgs>| {
+                if let Some(args) = args_opt {
+                    let mut pw = PWSTR::null();
+                    if unsafe { args.Uri(&mut pw) }.is_ok() && !pw.is_null() {
+                        let uri = unsafe { pw.to_string() }.unwrap_or_default();
+                        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+
+                        // Route internal rhombus:// pages/actions to native Rust handler.
+                        if uri.starts_with("rhombus://") {
+                            unsafe {
+                                let _ = args.SetCancel(true);
+                            }
+                            sink.pending.borrow_mut().internal_navs.push((sink.tab_id, uri));
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                    Some(sink.hwnd),
+                                    WM_RHOMBUS_INTERNAL_NAV,
+                                    windows::Win32::Foundation::WPARAM(sink.tab_id as usize),
+                                    windows::Win32::Foundation::LPARAM(0),
+                                );
+                            }
+                            return Ok(());
+                        }
+
+                        *sink.loading.borrow_mut() = Some(true);
+                        if let Some(w) = wv_opt {
+                            if uri.starts_with("http://") || uri.starts_with("https://") {
+                                let css_opt = sink
+                                    .shield
+                                    .read()
+                                    .ok()
+                                    .and_then(|s| s.cosmetic_hide_css(&uri));
+                                if let Some(css) = css_opt {
+                                    let escaped = serde_json::to_string(&css).unwrap_or_default();
+                                    let script = format!(
+                                        "(function(){{const s=document.createElement('style');s.textContent={escaped};(document.head||document.documentElement).appendChild(s);}})();"
+                                    );
+                                    unsafe {
+                                        let _ = w.ExecuteScript(&HSTRING::from(script), None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                post_tab_update(sink.hwnd, sink.tab_id);
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_NavigationStarting(&handler, &mut token);
+        }
+    }
+
+    // 8. NavigationCompleted
+    {
+        let sink = Rc::clone(&sink);
+        let handler = NavigationCompletedEventHandler::create(Box::new(
+            move |_, _: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+                *sink.loading.borrow_mut() = Some(false);
+                post_tab_update(sink.hwnd, sink.tab_id);
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_NavigationCompleted(&handler, &mut token);
+        }
+    }
+
+    // 9. NewWindowRequested -> open as a new tab inside Rhombus instead of a popup window
+    {
+        let sink = Rc::clone(&sink);
+        let handler = NewWindowRequestedEventHandler::create(Box::new(
+            move |_, args_opt: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
+                if let Some(args) = args_opt {
+                    let mut pw = PWSTR::null();
+                    if unsafe { args.Uri(&mut pw) }.is_ok() && !pw.is_null() {
+                        let uri = unsafe { pw.to_string() }.unwrap_or_default();
+                        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+                        if !uri.is_empty() {
+                            unsafe {
+                                let _ = args.SetHandled(true);
+                            }
+                            sink.pending.borrow_mut().new_tab_urls.push(uri);
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                    Some(sink.hwnd),
+                                    WM_RHOMBUS_NEW_TAB_REQUEST,
+                                    windows::Win32::Foundation::WPARAM(0),
+                                    windows::Win32::Foundation::LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_NewWindowRequested(&handler, &mut token);
+        }
+    }
+}
+
+fn handle_web_resource_requested(
+    sender: &ICoreWebView2,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    sink: &TabEventSink,
+) {
+    let Ok(request) = (unsafe { args.Request() }) else {
+        return;
+    };
+    let mut req_pw = PWSTR::null();
+    if unsafe { request.Uri(&mut req_pw) }.is_err() || req_pw.is_null() {
+        return;
+    }
+    let req_url = unsafe { req_pw.to_string() }.unwrap_or_default();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(req_pw.0.cast())) };
+
+    if !req_url.starts_with("http://") && !req_url.starts_with("https://") {
+        return;
+    }
+
+    let mut src_pw = PWSTR::null();
+    let source_url = if unsafe { sender.Source(&mut src_pw) }.is_ok() && !src_pw.is_null() {
+        let s = unsafe { src_pw.to_string() }.unwrap_or_default();
+        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(src_pw.0.cast())) };
+        if s.is_empty() { req_url.clone() } else { s }
+    } else {
+        req_url.clone()
+    };
+
+    let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+    let _ = unsafe { args.ResourceContext(&mut ctx) };
+    let req_type = match ctx {
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST => "xmlhttprequest",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "main_frame",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+        _ => "other",
+    };
+
+    let blocked = sink
+        .shield
+        .write()
+        .map(|mut s| s.should_block(&req_url, &source_url, req_type))
+        .unwrap_or(false);
+
+    if blocked {
+        if let Ok(resp) = unsafe {
+            sink.env.CreateWebResourceResponse(
+                None,
+                403,
+                &HSTRING::from("Blocked by Rhombus Shield"),
+                &HSTRING::from("Content-Type: text/plain\r\nCache-Control: no-store"),
+            )
+        } {
+            unsafe {
+                let _ = args.SetResponse(&resp);
+            }
+        }
+        *sink.blocked_delta.borrow_mut() += 1;
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(sink.hwnd),
+                WM_RHOMBUS_AD_BLOCKED,
+                windows::Win32::Foundation::WPARAM(sink.tab_id as usize),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
+pub fn clear_all_cookies(wv: &ICoreWebView2) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
+        if let Ok(mgr) = unsafe { wv2.CookieManager() } {
+            unsafe {
+                let _ = mgr.DeleteAllCookies();
+            }
+        }
+    }
+}
+
+pub fn navigate_webview(wv: &ICoreWebView2, url: &str, is_dark: bool) {
+    if url == "rhombus://newtab" || url.is_empty() {
+        let html = build_newtab_html(is_dark);
+        unsafe {
+            let _ = wv.NavigateToString(&HSTRING::from(html));
+        }
+    } else {
+        unsafe {
+            let _ = wv.Navigate(&HSTRING::from(url));
+        }
+    }
+}
+
+pub fn load_html(wv: &ICoreWebView2, html: &str) {
+    unsafe {
+        let _ = wv.NavigateToString(&HSTRING::from(html));
+    }
+}
+
+pub fn update_controller_bounds(ctrl: &ICoreWebView2Controller, rect: RECT) {
+    unsafe {
+        let _ = ctrl.SetBounds(rect);
+    }
+}
+
+fn post_tab_update(hwnd: HWND, tab_id: u64) {
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(hwnd),
+            WM_RHOMBUS_TAB_UPDATED,
+            windows::Win32::Foundation::WPARAM(tab_id as usize),
+            windows::Win32::Foundation::LPARAM(0),
+        );
+    }
+}
