@@ -1,6 +1,8 @@
 //! Native Rust ad & tracker blocking engine powered by Brave's `adblock` crate.
 //! Uses a serialized binary cache (`engine.dat`) for ultra-fast startup.
 
+pub mod updater;
+
 use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
@@ -8,8 +10,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-const DEFAULT_FILTERS: &str = include_str!("../../assets/default_filters.txt");
-const CACHE_VERSION: &str = "v2";
+pub const DEFAULT_FILTERS: &str = include_str!("../../assets/default_filters.txt");
+pub const CACHE_VERSION: &str = "v3-full";
 
 /// Essential verification/auth domains that our ad blocker & cosmetic injector
 /// must never interfere with (prevents broken human-check loops).
@@ -79,10 +81,27 @@ impl ShieldEngine {
         }
     }
 
-    fn compile_and_cache(rules: &str, cache_path: &Path, ver_path: &Path) -> Engine {
+    pub fn compile_engine(rules: &str) -> Engine {
         let mut set = FilterSet::new(false);
         set.add_filter_list(rules.to_string(), ParseOptions::default());
-        let engine = Engine::new_with_filter_set(set);
+        Engine::new_with_filter_set(set)
+    }
+
+    pub fn swap_engine(&mut self, new_engine: Engine) {
+        self.engine = new_engine;
+    }
+
+    pub fn reload_from_cache(&mut self, cache_path: &Path) {
+        if let Ok(bytes) = fs::read(cache_path) {
+            let mut eng = Engine::default();
+            if eng.deserialize(&bytes).is_ok() {
+                self.engine = eng;
+            }
+        }
+    }
+
+    fn compile_and_cache(rules: &str, cache_path: &Path, ver_path: &Path) -> Engine {
+        let engine = Self::compile_engine(rules);
         let bytes = engine.serialize();
         if let Some(parent) = cache_path.parent() {
             let _ = fs::create_dir_all(parent);

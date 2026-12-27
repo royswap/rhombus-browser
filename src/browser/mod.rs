@@ -8,7 +8,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
@@ -16,14 +18,15 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationStartingEventArgs,
-    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2WebResourceRequestedEventArgs,
+    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
+    ICoreWebView2WebResourceRequestedEventArgs,
     ICoreWebView2_22,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
     HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, SourceChangedEventHandler,
     WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{HWND, RECT};
@@ -457,6 +460,28 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
         let mut token = 0i64;
         unsafe {
             let _ = wv.add_NewWindowRequested(&handler, &mut token);
+        }
+    }
+    // 10. Auto-deny push notification permission spam (keeps fake VPN/alert popups away)
+    {
+        let handler = PermissionRequestedEventHandler::create(Box::new(
+            move |_, args_opt: Option<ICoreWebView2PermissionRequestedEventArgs>| {
+                if let Some(args) = args_opt {
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                    if unsafe { args.PermissionKind(&mut kind) }.is_ok()
+                        && kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
+                    {
+                        unsafe {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv.add_PermissionRequested(&handler, &mut token);
         }
     }
 }

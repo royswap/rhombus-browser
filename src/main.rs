@@ -114,6 +114,12 @@ impl RhombusApp {
             settings.adblock_enabled,
             settings.allowlist.clone(),
         )));
+        // Download/refresh full EasyList + EasyPrivacy + Peter Lowe's lists in the background.
+        crate::adblock::updater::spawn_filter_updater(
+            hwnd,
+            storage.data_dir.clone(),
+            storage.engine_cache_path(),
+        );
 
         let theme_mode = detect_system_theme();
         let palette = Palette::for_mode(theme_mode);
@@ -1522,6 +1528,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_RHOMBUS_INTERNAL_NAV => {
             with_app(|app| app.on_internal_nav());
+            return LRESULT(0);
+        }
+        crate::adblock::updater::WM_RHOMBUS_FILTERS_READY => {
+            with_app(|app| {
+                let cache = app.storage.engine_cache_path();
+                if let Ok(mut guard) = app.shield.write() {
+                    guard.reload_from_cache(&cache);
+                }
+            });
             return LRESULT(0);
         }
         WM_CLOSE => {
