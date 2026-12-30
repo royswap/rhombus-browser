@@ -297,6 +297,86 @@ pub fn toggle_bookmark(bookmarks: &mut Vec<Bookmark>, url: &str, title: &str) ->
     }
 }
 
+/// Predicts a website URL/host completion from bookmarks (first) and recent history.
+/// Preserves the user's exact typed prefix so inline autocomplete highlights only the suffix.
+pub fn predict_url_from_history(
+    prefix: &str,
+    history: &[HistoryEntry],
+    bookmarks: &[Bookmark],
+) -> Option<String> {
+    let raw = prefix.trim_start();
+    if raw.is_empty() || raw.contains(char::is_whitespace) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("rhombus://") || lower.starts_with("file://") || lower.starts_with("data:") {
+        return None;
+    }
+
+    let strip_url = |url: &str| -> Option<String> {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        let rest = rest.strip_prefix("www.").unwrap_or(rest);
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }
+    };
+
+    let host_from = |url: &str| -> Option<String> {
+        let host = extract_host(url)?;
+        let h = host.strip_prefix("www.").unwrap_or(&host);
+        if h.is_empty() { None } else { Some(h.to_string()) }
+    };
+
+    let match_candidate = |candidate: &str| -> Option<String> {
+        let cand_lower = candidate.to_ascii_lowercase();
+        if cand_lower.starts_with(&lower) && cand_lower.len() > lower.len() {
+            Some(format!("{}{}", raw, &candidate[raw.len()..]))
+        } else {
+            None
+        }
+    };
+
+    // 1. Host prefix match in bookmarks (highest priority)
+    for b in bookmarks {
+        if let Some(h) = host_from(&b.url) {
+            if let Some(m) = match_candidate(&h) {
+                return Some(m);
+            }
+        }
+    }
+    // 2. Host prefix match in history (most recent first)
+    for h_entry in history {
+        if let Some(h) = host_from(&h_entry.url) {
+            if let Some(m) = match_candidate(&h) {
+                return Some(m);
+            }
+        }
+    }
+    // 3. Full host/path prefix match in bookmarks, then history
+    if raw.contains('/') || raw.contains('.') {
+        for b in bookmarks {
+            if let Some(u) = strip_url(&b.url) {
+                if let Some(m) = match_candidate(&u) {
+                    return Some(m);
+                }
+            }
+        }
+        for h_entry in history {
+            if let Some(u) = strip_url(&h_entry.url) {
+                if let Some(m) = match_candidate(&u) {
+                    return Some(m);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Converts omnibox user input into a navigable URL, internal `rhombus://` page, or search query.
 pub fn resolve_omnibox_input(raw: &str, search_template: &str) -> String {
     let trimmed = raw.trim();
@@ -478,5 +558,25 @@ mod tests {
         assert_eq!(hist[0].title, "Old");
         clear_history_range(&mut hist, "all", now);
         assert!(hist.is_empty());
+    }
+
+    #[test]
+    fn predicts_url_from_history_and_bookmarks() {
+        let hist = vec![
+            HistoryEntry { title: "YouTube".into(), url: "https://www.youtube.com/".into(), visited_at: 2 },
+            HistoryEntry { title: "Rust".into(), url: "https://www.rust-lang.org/learn".into(), visited_at: 1 },
+        ];
+        let bms = vec![
+            Bookmark { title: "GitHub".into(), url: "https://github.com/royswap/rhombus-browser".into(), added_at: 1 },
+        ];
+        assert_eq!(predict_url_from_history("you", &hist, &bms), Some("youtube.com".into()));
+        assert_eq!(predict_url_from_history("git", &hist, &bms), Some("github.com".into()));
+        assert_eq!(
+            predict_url_from_history("github.com/roy", &hist, &bms),
+            Some("github.com/royswap/rhombus-browser".into())
+        );
+        assert_eq!(predict_url_from_history("rust lang", &hist, &bms), None);
+        assert_eq!(predict_url_from_history("", &hist, &bms), None);
+        assert_eq!(predict_url_from_history("zzz", &hist, &bms), None);
     }
 }

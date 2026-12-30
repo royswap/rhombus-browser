@@ -26,8 +26,8 @@ use crate::pages::{
 };
 use crate::storage::{
     AppStorage, Bookmark, DownloadEntry, HistoryEntry, Settings, clear_history_range, extract_host,
-    percent_decode, push_history, resolve_omnibox_input, toggle_bookmark, unix_now_secs,
-    upsert_download,
+    percent_decode, predict_url_from_history, push_history, resolve_omnibox_input, toggle_bookmark,
+    unix_now_secs, upsert_download,
 };
 use crate::theme::{Palette, ThemeMode, ThemePreset};
 use crate::ui::renderer::GpuRenderer;
@@ -61,7 +61,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -1836,6 +1836,56 @@ extern "system" fn omnibox_subclass_proc(
             if wparam.0 == 13 {
                 return LRESULT(0);
             }
+            let ch = wparam.0 as u32;
+            let res = unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam) };
+            // Inline URL autocomplete from bookmarks & history for normal printable typing.
+            // Skips Backspace (8), control chars, and Ctrl/Alt shortcuts.
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+            if ch >= 32 && ch != 127 && !ctrl && !alt {
+                let len = unsafe { GetWindowTextLengthW(hwnd) };
+                if len > 0 {
+                    let mut start: u32 = 0;
+                    let mut end: u32 = 0;
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            EM_GETSEL,
+                            Some(WPARAM(&mut start as *mut u32 as usize)),
+                            Some(LPARAM(&mut end as *mut u32 as isize)),
+                        );
+                    }
+                    // Only autocomplete when caret is at the end of the text.
+                    if start == end && end == len as u32 {
+                        let mut buf = vec![0u16; (len + 1) as usize];
+                        unsafe {
+                            GetWindowTextW(hwnd, &mut buf);
+                        }
+                        let typed = String::from_utf16_lossy(&buf[..len as usize]);
+                        let prediction = APP.with(|cell| {
+                            cell.try_borrow().ok().and_then(|g| {
+                                g.as_ref().and_then(|app| {
+                                    predict_url_from_history(&typed, &app.history, &app.bookmarks)
+                                })
+                            })
+                        });
+                        if let Some(full) = prediction {
+                            let h = HSTRING::from(full.as_str());
+                            let prefix_utf16 = typed.encode_utf16().count();
+                            unsafe {
+                                let _ = SetWindowTextW(hwnd, &h);
+                                SendMessageW(
+                                    hwnd,
+                                    EM_SETSEL,
+                                    Some(WPARAM(prefix_utf16)),
+                                    Some(LPARAM(-1)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            return res;
         }
         WM_SETFOCUS => {
             with_app(|app| {
