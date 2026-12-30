@@ -13,9 +13,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
     COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Controller2, ICoreWebView2DownloadOperation,
@@ -390,11 +392,14 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
                                     })
                                     .unwrap_or_else(|| uri.clone());
 
-                                let blocked = sink
-                                    .shield
-                                    .write()
-                                    .map(|mut s| s.should_block(&uri, &source_url, "main_frame"))
-                                    .unwrap_or(false);
+                                let blocked = if crate::adblock::is_suspicious_popup_url(&uri, &source_url) {
+                                    true
+                                } else {
+                                    sink.shield
+                                        .write()
+                                        .map(|mut s| s.should_block(&uri, &source_url, "main_frame"))
+                                        .unwrap_or(false)
+                                };
                                 if blocked {
                                     unsafe {
                                         let _ = args.SetCancel(true);
@@ -446,11 +451,31 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
         }
     }
 
-    // 8. NavigationCompleted
+    // 8. NavigationCompleted — also re-apply cosmetic CSS in case head wasn't ready during NavigationStarting
     {
         let sink = Rc::clone(&sink);
         let handler = NavigationCompletedEventHandler::create(Box::new(
-            move |_, _: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+            move |wv_opt, _: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+                if let Some(w) = wv_opt {
+                    let mut pw = PWSTR::null();
+                    if unsafe { w.Source(&mut pw) }.is_ok() && !pw.is_null() {
+                        let uri = unsafe { pw.to_string() }.unwrap_or_default();
+                        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+                        if (uri.starts_with("http://") || uri.starts_with("https://"))
+                            && !crate::adblock::is_verification_url(&uri)
+                        {
+                            if let Some(css) = sink.shield.read().ok().and_then(|s| s.cosmetic_hide_css(&uri)) {
+                                let escaped = serde_json::to_string(&css).unwrap_or_default();
+                                let script = format!(
+                                    "(function(){{if(document.getElementById('__rhombus_cosmetic'))return;const s=document.createElement('style');s.id='__rhombus_cosmetic';s.textContent={escaped};(document.head||document.documentElement).appendChild(s);}})();"
+                                );
+                                unsafe {
+                                    let _ = w.ExecuteScript(&HSTRING::from(script), None);
+                                }
+                            }
+                        }
+                    }
+                }
                 *sink.loading.borrow_mut() = Some(false);
                 post_tab_update(sink.hwnd, sink.tab_id);
                 Ok(())
@@ -512,16 +537,35 @@ pub fn attach_tab_handlers(wv: &ICoreWebView2, sink: Rc<TabEventSink>) {
                                 .unwrap_or(false);
                             let suspicious = crate::adblock::is_suspicious_popup_url(&uri, &source_url);
 
+                            let is_sized_popup = unsafe {
+                                args.WindowFeatures()
+                                    .ok()
+                                    .map(|f| {
+                                        let mut has_size = windows::core::BOOL::default();
+                                        let mut has_pos = windows::core::BOOL::default();
+                                        let _ = f.HasSize(&mut has_size);
+                                        let _ = f.HasPosition(&mut has_pos);
+                                        has_size.as_bool() || has_pos.as_bool()
+                                    })
+                                    .unwrap_or(false)
+                            };
                             let is_ad_popup = if site_paused || auth_or_verification {
                                 false
                             } else if cross_origin_popup
-                                && (!user_init.as_bool() || recent_video_click || suspicious)
+                                && (!user_init.as_bool()
+                                    || recent_video_click
+                                    || suspicious
+                                    || is_sized_popup)
                             {
                                 true
                             } else {
                                 sink.shield
                                     .write()
-                                    .map(|mut s| s.should_block(&uri, &source_url, "main_frame"))
+                                    .map(|mut s| {
+                                        // Check `"popup"` first so EasyList/uBlock `$popup` rules fire!
+                                        s.should_block(&uri, &source_url, "popup")
+                                            || s.should_block(&uri, &source_url, "main_frame")
+                                    })
                                     .unwrap_or(false)
                             };
 
@@ -791,10 +835,21 @@ fn handle_web_resource_requested(
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST => "xmlhttprequest",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "main_frame",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+        | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => {
+            // Distinguish iframe documents (`sub_frame`) from top-level navigations
+            // so EasyList/uBlock `$subdocument` rules actually fire on in-page ad iframes.
+            if req_url != source_url {
+                "sub_frame"
+            } else {
+                "main_frame"
+            }
+        }
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
         _ => "other",
     };
 

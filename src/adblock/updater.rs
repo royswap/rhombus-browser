@@ -25,6 +25,22 @@ const FILTER_URLS: &[(&str, &str)] = &[
         "peterlowe.txt",
         "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0",
     ),
+    (
+        "ublock-filters.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+    ),
+    (
+        "ublock-quick-fixes.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
+    ),
+    (
+        "ublock-badware.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
+    ),
+    (
+        "ublock-privacy.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
+    ),
 ];
 
 /// Spawns a non-blocking background thread to refresh full EasyList/EasyPrivacy rules
@@ -36,11 +52,15 @@ pub fn spawn_filter_updater(hwnd: HWND, data_dir: PathBuf, cache_path: PathBuf) 
         let _ = fs::create_dir_all(&lists_dir);
         let stamp_path = lists_dir.join("last_update.stamp");
 
-        let needs_update = fs::metadata(&stamp_path)
-            .and_then(|m| m.modified())
-            .and_then(|t| SystemTime::now().duration_since(t).map_err(std::io::Error::other))
-            .map(|age| age >= REFRESH_AFTER)
-            .unwrap_or(true);
+        let missing_any = FILTER_URLS
+            .iter()
+            .any(|(filename, _)| !lists_dir.join(filename).exists());
+        let needs_update = missing_any
+            || fs::metadata(&stamp_path)
+                .and_then(|m| m.modified())
+                .and_then(|t| SystemTime::now().duration_since(t).map_err(std::io::Error::other))
+                .map(|age| age >= REFRESH_AFTER)
+                .unwrap_or(true);
 
         if needs_update {
             let mut any_downloaded = false;

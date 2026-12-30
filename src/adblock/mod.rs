@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_FILTERS: &str = include_str!("../../assets/default_filters.txt");
-pub const CACHE_VERSION: &str = "v3-full";
+pub const CACHE_VERSION: &str = "v4-hardened";
 
 /// Essential verification/auth domains that our ad blocker & cosmetic injector
 /// must never interfere with (prevents broken human-check loops).
@@ -62,22 +62,49 @@ pub fn is_suspicious_popup_url(url: &str, source_url: &str) -> bool {
         ".click", ".cfd", ".sbs", ".cyou", ".icu", ".quest", ".rest", ".monster",
         ".buzz", ".lol", ".mom", ".top", ".bond", ".autos", ".makeup", ".beauty",
         ".hair", ".skin", ".homes", ".boats", ".yachts", ".lat", ".pics", ".bid",
-        ".loan", ".gq", ".ml", ".ga", ".cf", ".tk",
+        ".loan", ".gq", ".ml", ".ga", ".cf", ".tk", ".xyz", ".vip", ".bar",
+        ".cam", ".club", ".fun", ".guru", ".live", ".online", ".pw", ".site",
+        ".space", ".store", ".stream", ".surf", ".uno", ".website", ".work",
+        ".world", ".zip", ".mov",
     ];
     if AD_TLDS.iter().any(|tld| lower_host.ends_with(tld)) {
         return true;
     }
 
-    // 2. Opaque long random tracker path segments (e.g. /cx/<60+ random chars>)
+    // 2. Common ad-network click-tracker / popunder URL markers
+    let lower_url = url.to_ascii_lowercase();
+    const POPUP_MARKERS: &[&str] = &[
+        "/popunder", "/pop.php", "/pop?", "/adclick", "/click.php",
+        "/aff_c?", "/aff_ad?", "/smartlink", "/directlink", "/redirect.php",
+        "zoneid=", "clickid=", "click_id=", "subid=", "campaign_id=",
+        "adserver", "popads", "propellerads", "exoclick", "trafficjunky",
+        "juicyads", "hilltopads", "adsterra", "monetag", "onclickads",
+    ];
+    if POPUP_MARKERS.iter().any(|m| lower_url.contains(m)) {
+        return true;
+    }
+
+    // 3. Opaque long random tracker path segments (e.g. /cx/<48+ random chars>)
+    //    OR paired short uppercase affiliate/CPA redirect tokens (e.g. /92LRW6H/2CTPL/)
     if let Some(after_scheme) = url.split_once("://").map(|(_, r)| r) {
         if let Some((_, path_and_q)) = after_scheme.split_once('/') {
             let path = path_and_q.split(['?', '#']).next().unwrap_or("");
-            if path.split('/').any(|seg| {
+            let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.iter().any(|seg| {
                 seg.len() >= 48
                     && seg.bytes().any(|b| b.is_ascii_uppercase())
                     && seg.bytes().any(|b| b.is_ascii_lowercase())
                     && seg.bytes().any(|b| b.is_ascii_digit())
             }) {
+                return true;
+            }
+            let is_cpa_token = |seg: &str| {
+                (4..=12).contains(&seg.len())
+                    && seg.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && seg.bytes().any(|b| b.is_ascii_uppercase())
+                    && seg.bytes().any(|b| b.is_ascii_digit())
+            };
+            if segs.len() == 2 && is_cpa_token(segs[0]) && is_cpa_token(segs[1]) {
                 return true;
             }
         }
@@ -249,14 +276,51 @@ pub const POPUNDER_GUARD_JS: &str = r#"(function(){
       return origAnchorClick.apply(this, arguments);
     };
 
-    // Guard window.open against cross-origin popunders fired on video/overlay clicks.
+    // Inject lightweight baseline cosmetic CSS to hide stubborn in-page ad slots
+    // immediately before layout (even before EasyList finishes loading).
+    try {
+      const styleId = '__rhombus_base_adhide';
+      if (!document.getElementById(styleId)) {
+        const st = document.createElement('style');
+        st.id = styleId;
+        st.textContent = [
+          'ins.adsbygoogle',
+          '[id^="google_ads_iframe_"]',
+          '[id^="div-gpt-ad"]',
+          '[data-ad-slot]',
+          '[data-ad-client]',
+          'iframe[src*="doubleclick.net"]',
+          'iframe[src*="googlesyndication.com"]',
+          'iframe[src*="adnxs.com"]',
+          'iframe[src*="exoclick.com"]',
+          'iframe[src*="popads.net"]',
+          'iframe[src*="propellerads.com"]',
+          'iframe[src*="trafficjunky"]',
+          'iframe[src*="juicyads"]',
+          'iframe[src*="adsterra"]',
+          'iframe[src*="monetag"]',
+          '.ad-container-fixed',
+          '.floating-ad',
+          '.sticky-ad',
+          '.popunder-overlay'
+        ].join(',') + '{display:none!important;visibility:hidden!important;pointer-events:none!important;}';
+        (document.head || document.documentElement).appendChild(st);
+      }
+    } catch (_) {}
+
+    // Guard window.open against cross-origin popunders AND blank-tab redirects
+    // (window.open('', '_blank') followed by win.location = 'https://ad...').
     const origOpen = window.open;
-    const dummyWin = { closed: true, focus() {}, blur() {}, close() {}, postMessage() {} };
+    const dummyWin = { closed: true, focus() {}, blur() {}, close() {}, postMessage() {}, location: { href: '', replace() {}, assign() {} } };
     window.open = function (url, target, features) {
       try {
-        const u = url ? String(url) : '';
+        const u = url ? String(url).trim() : '';
+        const sinceClick = performance.now() - lastClickTime;
+        const isBlank = !u || u === 'about:blank';
+        if (isBlank && (lastClickWasVideoOrOverlay || !lastClickOnRealAnchor || sinceClick > 1500)) {
+          return dummyWin;
+        }
         if (u && isCrossOrigin(u) && !isAllowedPopupUrl(u)) {
-          const sinceClick = performance.now() - lastClickTime;
           if (lastClickWasVideoOrOverlay || !lastClickOnRealAnchor || sinceClick > 1500) {
             return dummyWin;
           }
@@ -615,6 +679,10 @@ mod tests {
         assert!(is_suspicious_popup_url(
             "https://wb.metringclastic.click/cx/7h7N8tbPOTsIllhAwidSMzRH0YgzTXf7eYDijDpR5WdOQZGO4r3t0Erd4CKrHWj5",
             "https://ramoflix.example/watch"
+        ));
+        assert!(is_suspicious_popup_url(
+            "https://www.ourdreamersai13.com/92LRW6H/2CTPL/",
+            "https://example.org/"
         ));
         assert!(!is_suspicious_popup_url(
             "https://accounts.google.com/o/oauth2/auth",
