@@ -791,7 +791,7 @@ impl RhombusApp {
     fn on_new_tab_requests(&mut self) {
         let urls: Vec<String> = self.pending.borrow_mut().new_tab_urls.drain(..).collect();
         for url in urls {
-            self.new_tab(url);
+            self.new_background_tab(url);
         }
     }
 
@@ -1352,6 +1352,14 @@ impl RhombusApp {
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
         }
+    }
+
+    fn new_background_tab(&mut self, url: String) {
+        let id = self.alloc_tab_id();
+        let title = crate::storage::extract_host(&url).unwrap_or_else(|| url.clone());
+        let insert_at = (self.active_index + 1).min(self.tabs.len());
+        self.tabs.insert(insert_at, Tab::new(id, url, title));
+        self.relayout();
     }
 
     fn open_or_focus_tab(&mut self, url: &str) {

@@ -1,6 +1,6 @@
 [package]
 name = "rhombus"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 description = "Rhombus — Fast, low-RAM, GPU-accelerated Windows browser with built-in ad blocker"
 
